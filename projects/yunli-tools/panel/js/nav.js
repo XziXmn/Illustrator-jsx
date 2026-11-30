@@ -42,7 +42,7 @@
     { id:"design", title:"设计处理", items:[
       { id:"fonts", title:"字体与文字", desc:"转曲恢复、文字提取与合并拆分", view:"fonts" },
       { id:"split", title:"图片分切", desc:"按矩形刀线无损分割嵌入位图", view:"split" },
-      { id:"batchmask", title:"批量蒙版", desc:"按刀线覆盖范围批量原位建立剪切蒙版", view:"batchmask" },
+      { id:"batchmask", title:"批量蒙版", desc:"按刀线覆盖范围建立剪切蒙版并支持居中对齐", view:"batchmask" },
       { id:"spotselect", title:"专色选择", desc:"按专色百分比选择等于、大于或小于的对象", view:"spotselect" },
       { id:"barcode", title:"条码生成", desc:"创建印刷条码", disabled:true }
     ] }

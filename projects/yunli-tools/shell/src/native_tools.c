@@ -298,10 +298,23 @@ enum {
 #define kFirstAfterSecond        2
 #define kVisibleBounds           0x0000
 #define kNoStrokeBounds          0x0002
+#define kExcludeHiddenObjectBounds 0x0010
 #define kExcludeGuideBounds      0x0040
 #define kTransferStyle           (1U << 1)
 #define kTransferOpacityMask     (1U << 2)
 #define kColorSpaceHasAlpha      0x10
+
+/* AITransformArtOptions (严格对齐 AITransformArt.h) */
+enum {
+    kTransformObjects            = (1 << 0),
+    kTransformFillGradients      = (1 << 1),
+    kTransformFillPatterns       = (1 << 2),
+    kTransformStrokePatterns     = (1 << 3),
+    kScaleLines                  = (1 << 4),
+    kTransformLinkedMasks        = (1 << 5),
+    kTransformNotifyPluginGroups = (1 << 8),
+    kTransformStrokeGradients    = (1 << 10)
+};
 
 /* ---------------- SDK Suites (按脚本核对的精确槽位) ---------------- */
 
@@ -407,9 +420,15 @@ typedef struct {
     void    *pad7_10[4];                                                                   /* 7..10 */
     AIErr    (*GetPaintAttributes)(AIArtStyleHandle artStyle, AIPathStyle *style,
                                    void *paintData);                                       /* 11 */
-    void    *pad12_32[21];                                                                 /* 12..32 */
+    void    *pad12_31[20];                                                                 /* 12..31 */
+    AIErr    (*TransformObjectArtStyle)(AIArtHandle art, AIRealMatrix *matrix,
+                                        AIReal lineScale, int32_t flags);                  /* 32 */
     uint32_t (*ExamineStyle)(AIArtStyleHandle artStyle, uint32_t checkFor);                /* 33 */
 } AIArtStyleSuiteMin;
+
+typedef struct {
+    AIErr (*TransformArt)(AIArtHandle art, AIRealMatrix *matrix, AIReal lineScale, int32_t flags); /* 0 */
+} AITransformArtSuiteMin;
 
 typedef struct {
     AIErr     (*NewParser)(AIStyleParser *parser);                                         /* 0 */
@@ -516,6 +535,7 @@ static struct {
     AIBlendStyleSuiteMin      *blend;
     AIArtStyleSuiteMin        *artStyle;
     AIArtStyleParserSuiteMin  *styleParser;
+    AITransformArtSuiteMin    *xform;
 } N;
 
 YUNLI_NATIVE_API void __cdecl YunLiNativeInit(void *basicSuite, void *pluginSelf, void *unicodeSuite, YunLiLogFn logFn)
@@ -563,6 +583,7 @@ static int EnsureSuites(void)
     N.blend = (AIBlendStyleSuiteMin *) AcquireRange("AI Blend Style Suite", 5, 4);
     N.artStyle = (AIArtStyleSuiteMin *)AcquireRange("AI Art Style Suite", 8, 6);
     N.styleParser = (AIArtStyleParserSuiteMin *)AcquireRange("AI Art Style Parser Suite", 9, 5);
+    N.xform = (AITransformArtSuiteMin *)AcquireRange("AI Transform Art Suite", 3, 1);
     if (!N.doc || !N.art || !N.raster || !N.path || !N.style || !N.match || !N.mem || !N.layer || !N.group || !N.cc) {
         return 0;
     }
@@ -2150,10 +2171,48 @@ static int GetArtVisualBounds(AIArtHandle art, AIRealRect *out)
 {
     memset(out, 0, sizeof(*out));
     if (!art) return 0;
-    if (N.art->GetArtTransformBounds(art, NULL, kVisibleBounds | kNoStrokeBounds, out) == 0) {
+    if (N.art->GetArtTransformBounds(art, NULL,
+            kVisibleBounds | kNoStrokeBounds | kExcludeGuideBounds | kExcludeHiddenObjectBounds, out) == 0) {
         return 1;
     }
     return (N.art->GetArtBounds(art, out) == 0);
+}
+
+/* 递归平移对象及其渐变、图案、不透明度蒙版(AITransformArtSuite::TransformArt 不深层遍历编组与复合路径) */
+static void TranslateArtRecursive(AIArtHandle art, AIRealMatrix *mat, int inCompound)
+{
+    if (!art || !mat || !N.xform || !N.xform->TransformArt) return;
+    short type = 0;
+    if (N.art->GetArtType(art, &type) != 0) return;
+
+    if (type == kGroupArt || type == kCompoundPathArt) {
+        int childInCompound = (type == kCompoundPathArt) ? 1 : inCompound;
+        AIArtHandle ch = NULL;
+        if (N.art->GetArtFirstChild(art, &ch) == 0) {
+            while (ch) {
+                AIArtHandle nx = NULL;
+                N.art->GetArtSibling(ch, &nx);
+                TranslateArtRecursive(ch, mat, childInCompound);
+                ch = nx;
+            }
+        }
+        if (N.artStyle && N.artStyle->TransformObjectArtStyle) {
+            N.artStyle->TransformObjectArtStyle(art, mat, 1.0,
+                kTransformObjects | kTransformFillGradients | kTransformFillPatterns |
+                kTransformStrokePatterns | kTransformStrokeGradients);
+        }
+        N.xform->TransformArt(art, mat, 1.0, kTransformLinkedMasks);
+        N.art->SetArtBounds(art);
+        return;
+    }
+
+    int canStyleAtParent = (inCompound && N.artStyle && N.artStyle->TransformObjectArtStyle);
+    int32_t flags = canStyleAtParent
+        ? (kTransformObjects | kScaleLines | kTransformNotifyPluginGroups)
+        : (kTransformObjects | kTransformFillGradients | kTransformFillPatterns |
+           kTransformStrokePatterns | kTransformStrokeGradients | kScaleLines |
+           kTransformLinkedMasks | kTransformNotifyPluginGroups);
+    N.xform->TransformArt(art, mat, 1.0, flags);
 }
 
 static int IsClosedDieCutShape(AIArtHandle art, int requireNoFill)
@@ -2529,8 +2588,9 @@ static void HandleBatchMaskRun(const char *reqJson, StrBuf *out)
 
     char detectMode[32] = "auto";
     JsonGetStr(reqJson, "detectMode", detectMode, sizeof(detectMode));
-    double tolMm  = JsonGetNum(reqJson, "toleranceMm", 0.0);
-    int skipEmpty = JsonGetBool(reqJson, "skipEmpty", 1);
+    double tolMm    = JsonGetNum(reqJson, "toleranceMm", 0.0);
+    int skipEmpty   = JsonGetBool(reqJson, "skipEmpty", 1);
+    int centerAlign = JsonGetBool(reqJson, "centerAlign", 0);
     if (tolMm < -50.0) tolMm = -50.0;
     if (tolMm > 50.0)  tolMm = 50.0;
     double tolPt = tolMm * (72.0 / 25.4);
@@ -2602,7 +2662,7 @@ static void HandleBatchMaskRun(const char *reqJson, StrBuf *out)
     emptyStyle.resolution = 800.0;
 
     ArtVec createdGroups = {0};
-    int created = 0, skipped = 0, duplicated = 0, maskedItems = 0;
+    int created = 0, skipped = 0, duplicated = 0, maskedItems = 0, aligned = 0;
     AIErr lastErr = 0;
 
     for (int d = 0; d < D; d++) {
@@ -2625,6 +2685,7 @@ static void HandleBatchMaskRun(const char *reqJson, StrBuf *out)
         lastErr = N.art->NewArt(kGroupArt, kPlaceAbove, anchor, &grp);
         if (lastErr != 0 || !grp) break;
 
+        ArtVec placedItems = {0};
         /* 按原始堆叠顺序(从顶到底)依次放入剪切组底部, 100% 保持原图层前后关系 */
         for (int j = 0; j < C; j++) {
             if (!mat[(size_t)d * (size_t)C + (size_t)j]) continue;
@@ -2635,13 +2696,50 @@ static void HandleBatchMaskRun(const char *reqJson, StrBuf *out)
                 if (N.art->DuplicateArt(obj, kPlaceInsideOnBottom, grp, &dup) == 0 && dup) {
                     duplicated++;
                     maskedItems++;
+                    ArtVecPushUnique(&placedItems, dup);
                 }
             } else {
                 if (N.art->ReorderArt(obj, kPlaceInsideOnBottom, grp) == 0) {
                     maskedItems++;
+                    ArtVecPushUnique(&placedItems, obj);
                 }
             }
         }
+
+        /* 若开启按刀线居中: 以组内下方对象联合边界中心为基准, 平移对齐到该刀线几何中心 */
+        if (centerAlign && placedItems.count > 0 && N.xform && N.xform->TransformArt) {
+            AIRealRect dBox, uBox;
+            memset(&uBox, 0, sizeof(uBox));
+            int uValid = 0;
+            for (int k = 0; k < placedItems.count; k++) {
+                AIRealRect b;
+                if (!GetArtVisualBounds(placedItems.items[k], &b)) continue;
+                if (!uValid) {
+                    uBox = b;
+                    uValid = 1;
+                } else {
+                    if (b.left   < uBox.left)   uBox.left   = b.left;
+                    if (b.right  > uBox.right)  uBox.right  = b.right;
+                    if (b.top    > uBox.top)    uBox.top    = b.top;
+                    if (b.bottom < uBox.bottom) uBox.bottom = b.bottom;
+                }
+            }
+            if (uValid && GetArtVisualBounds(dieCut, &dBox)) {
+                double dx = 0.5 * (dBox.left + dBox.right) - 0.5 * (uBox.left + uBox.right);
+                double dy = 0.5 * (dBox.top  + dBox.bottom) - 0.5 * (uBox.top  + uBox.bottom);
+                if (fabs(dx) > 1e-4 || fabs(dy) > 1e-4) {
+                    AIRealMatrix tr;
+                    tr.a = 1.0; tr.b = 0.0;
+                    tr.c = 0.0; tr.d = 1.0;
+                    tr.tx = dx; tr.ty = dy;
+                    for (int k = 0; k < placedItems.count; k++) {
+                        TranslateArtRecursive(placedItems.items[k], &tr, 0);
+                    }
+                }
+                aligned++;
+            }
+        }
+        ArtVecFree(&placedItems);
 
         /* 直接用原刀线作为剪切蒙版路径(置于剪切组最顶层、清除填描、先设剪切组再设 kArtIsClipMask) */
         N.art->ReorderArt(dieCut, kPlaceInsideOnTop, grp);
@@ -2673,8 +2771,8 @@ static void HandleBatchMaskRun(const char *reqJson, StrBuf *out)
         SbAppend(out, "{\"ok\":false,\"error\":\"没有刀线与内容对象存在重叠，未建立剪切蒙版。\"}");
     } else {
         SbAppend(out, "{\"ok\":true,\"data\":{");
-        SbAppendFmt(out, "\"count\":%d,\"skipped\":%d,\"duplicated\":%d,\"maskedItems\":%d,\"dieCutCount\":%d,\"elapsedMs\":%lu,\"usedMode\":",
-            created, skipped, duplicated, maskedItems, D, (unsigned long)elapsed);
+        SbAppendFmt(out, "\"count\":%d,\"skipped\":%d,\"duplicated\":%d,\"maskedItems\":%d,\"aligned\":%d,\"dieCutCount\":%d,\"elapsedMs\":%lu,\"usedMode\":",
+            created, skipped, duplicated, maskedItems, aligned, D, (unsigned long)elapsed);
         SbAppendJsonStr(out, usedMode);
         SbAppend(out, "}}");
     }

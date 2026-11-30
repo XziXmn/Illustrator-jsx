@@ -165,6 +165,22 @@ async function routeAssets(page) {
     await brokenPicture.keyboard.press("Escape");
     await brokenPicture.locator("#artboard-preview").waitFor({state:"hidden"});
     await brokenPicture.close();
+    // 批量蒙版居中选项应随视口变化保持，并向桥传递 centerAlign。
+    const bm = await browser.newPage({viewport:{width:272,height:400}});
+    await routeAssets(bm);
+    await bm.addInitScript(mock);
+    await bm.goto("http://local.test/index.html#batchmask");
+    await bm.waitForFunction(() => !document.getElementById("bm-run").disabled);
+    assert.equal(await bm.locator("#bm-center").isChecked(), false);
+    await bm.locator("#bm-center").check();
+    await bm.waitForFunction(() => document.getElementById("bm-status").textContent.includes("居中对齐"));
+    await bm.setViewportSize({width:348,height:648});
+    assert.ok(await bm.locator("#bm-center").isChecked());
+    await bm.locator("#bm-run").click();
+    await bm.waitForFunction(() => document.getElementById("bm-status").textContent.includes("已居中 12 组"));
+    const bmReq = JSON.parse(await bm.evaluate(() => document.documentElement.getAttribute("data-ui-batchmask")));
+    assert.equal(bmReq.centerAlign, true);
+    await bm.close();
     console.log(count + "/" + sizes.length * surfaces.length * 2 + " 布局检查通过（模拟桥）");
   } finally { await browser.close(); }
 })().catch(error => { console.error(error); process.exitCode = 1; });

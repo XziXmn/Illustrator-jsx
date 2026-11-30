@@ -119,7 +119,8 @@
         var extra = sc > 0 ? (" · 跨刀线自动复制 " + sc + " 个") : "";
         $("bm-meta").textContent = "刀线 " + dc + " 条（" + modeLabel + "） · 内容 " + cc + " 个" + extra;
         if (mc > 0) {
-          setStatus("bm-status", "已匹配 " + mc + " / " + dc + " 条刀线，可直接原位建蒙版。", "ok");
+          var actionTip = $("bm-center").checked ? "，将居中对齐下方对象并建蒙版。" : "，可直接原位建蒙版。";
+          setStatus("bm-status", "已匹配 " + mc + " / " + dc + " 条刀线" + actionTip, "ok");
           $("bm-run").disabled = false;
         } else {
           setStatus("bm-status", "刀线与内容边界无重叠，可调整容差或检查选区。", "err");
@@ -142,6 +143,7 @@
 
   $("bm-refresh").addEventListener("click", refreshBatchMask);
   $("bm-detect").addEventListener("change", refreshBatchMask);
+  $("bm-center").addEventListener("change", refreshBatchMask);
   $("bm-tol").addEventListener("input", function () {
     if (bmTolTimer) clearTimeout(bmTolTimer);
     bmTolTimer = setTimeout(function () {
@@ -164,13 +166,15 @@
     YunLiTool.request("batchMaskRun", {
       detectMode: $("bm-detect").value,
       toleranceMm: tol,
-      skipEmpty: $("bm-skip").checked
+      skipEmpty: $("bm-skip").checked,
+      centerAlign: $("bm-center").checked
     }).then(function (data) {
       ignoreSelUntil = Date.now() + 900;
       var skipText = data.skipped > 0 ? ("，跳过 " + data.skipped + " 条空刀线") : "";
       var dupText = data.duplicated > 0 ? ("，跨刀线复制 " + data.duplicated + " 个") : "";
+      var alignText = data.aligned > 0 ? ("，已居中 " + data.aligned + " 组") : "";
       var sec = data.elapsedMs ? ("（" + (data.elapsedMs / 1000).toFixed(2) + "s）") : "";
-      setStatus("bm-status", "已完成：建立 " + data.count + " 个剪切蒙版" + skipText + dupText + sec, "ok");
+      setStatus("bm-status", "已完成：建立 " + data.count + " 个剪切蒙版" + alignText + skipText + dupText + sec, "ok");
       $("bm-meta").textContent = "共处理刀线 " + data.dieCutCount + " 条 · 归入对象 " + (data.maskedItems || 0) + " 次（支持 Ctrl+Z 撤销）";
     }).catch(function (e) {
       setStatus("bm-status", e.message, "err");

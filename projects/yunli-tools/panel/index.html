@@ -143,11 +143,12 @@
         </div>
         <div class="stack spot-checks">
           <label class="check" title="跳过覆盖范围内没有内容对象的刀线，保持原样不动"><input id="bm-skip" type="checkbox" checked>跳过无重叠刀线</label>
+          <label class="check" title="建立蒙版前，将各刀线内匹配到的下方对象按该刀线几何中心居中对齐"><input id="bm-center" type="checkbox">下方对象按刀线居中</label>
         </div>
       </section>
     </div>
   </div>
-  <div class="page-foot"><div class="page-actions"><p class="hint">原位建立剪切蒙版</p><button id="bm-run" class="primary" type="button" disabled>开始蒙版</button></div></div>
+  <div class="page-foot"><div class="page-actions"><p class="hint">按刀线建立剪切蒙版</p><button id="bm-run" class="primary" type="button" disabled>开始蒙版</button></div></div>
 </main>
 <main id="view-spotselect" class="page tool-page" aria-labelledby="spotselect-title" hidden>
   <div class="page-scroll">
@@ -196,15 +197,15 @@
     <div data-id="boards" class="board-list"><p class="empty-state">连接文档后显示画板。</p></div>
   </section>
 </template>
-<script src="js/bridge.js?v=32"></script>
-<script src="js/tool-bridge.js?v=32"></script>
-<script src="js/nav.js?v=32"></script>
-<script src="js/update.js?v=32"></script>
-<script src="js/font-loader.js?v=32"></script>
-<script src="js/home.js?v=32"></script>
-<script src="js/export-preview.js?v=32"></script>
-<script src="js/tools.js?v=32"></script>
-<script src="js/pdf.js?v=32"></script>
-<script src="js/spot-tools.js?v=32"></script>
+<script src="js/bridge.js?v=33"></script>
+<script src="js/tool-bridge.js?v=33"></script>
+<script src="js/nav.js?v=33"></script>
+<script src="js/update.js?v=33"></script>
+<script src="js/font-loader.js?v=33"></script>
+<script src="js/home.js?v=33"></script>
+<script src="js/export-preview.js?v=33"></script>
+<script src="js/tools.js?v=33"></script>
+<script src="js/pdf.js?v=33"></script>
+<script src="js/spot-tools.js?v=33"></script>
 </body>
 </html>

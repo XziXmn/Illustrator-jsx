@@ -1,14 +1,14 @@
 {
-    "version":  "0.4.4",
-    "tag":  "yunli-v0.4.4",
+    "version":  "0.4.5",
+    "tag":  "yunli-v0.4.5",
     "asset":  "YunLiTools.aip",
-    "sha256":  "bd566c79089ad93be5bd9a86c236ec7bd0d1afde083e99b47175004c915769be",
+    "sha256":  "1a6d1036bb4ca57081672bb456227cb14e836ae1332932b202ee1e587f202ab3",
     "shellVersion":  2,
     "hot":  {
-                "asset":  "YunLiHot-0.4.4.zip",
-                "sha256":  "c705ee95ec1d8f5523c0bbe842d9c65bec77ca36dea6983fa76c3faaee801167",
+                "asset":  "YunLiHot-0.4.5.zip",
+                "sha256":  "06d1a9dcbe37b41237fd0c351e0341f74b8a66454113904dc667abf6bd0dcfa7",
                 "minShell":  2
             },
-    "notes":  "新增批量蒙版（按刀线覆盖范围原位建立剪切蒙版）与更新源防缓存。",
-    "published":  "2026-11-28"
+    "notes":  "批量蒙版新增下方对象按刀线几何中心居中对齐功能。",
+    "published":  "2026-11-30"
 }
