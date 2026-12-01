@@ -1,19 +1,13 @@
-// 标记保持左右分区；导出通道共用模板，窄窗口上下排列。
+// 标记保持左右分区；文件导出「画板」「图层」共用同构双区布局与行内四色/灰度翻转胶囊。
 (function () {
   "use strict";
-  var channelTemplate = document.getElementById("export-channel");
-  [{ id: "cmyk", title: "四色" }, { id: "gray", title: "工艺" }].forEach(function (channel) {
-    var content = channelTemplate.content.cloneNode(true);
-    content.querySelector("h2").textContent = channel.title;
-    content.querySelectorAll("[data-id]").forEach(function (node) {
-      var key = node.getAttribute("data-id");
-      node.id = "ex-" + channel.id + "-" + key;
-      if (key === "aa" || key === "ppi") node.setAttribute("aria-label", channel.title + (key === "aa" ? "抗锯齿" : " PPI"));
-    });
-    document.getElementById("export-channels").appendChild(content);
-  });
+  var PROCESS_RE = /(白墨|烫金|烫银|金|银|UV|工艺|击凸|压纹|压凹|起鼓|专色|局部|刀线|刀模|模切|激凸|磨砂|逆向|光油|哑油|spot|foil|varnish|uv)/i;
   var doc = null;
-  var signature = "";
+  var boardSig = "";
+  var spotSig = "";
+  var layerSig = "";
+  var activeExportTab = "boards";
+  var previewDirty = false;
   var processes = ["无", "烫金", "烫银", "UV1", "UV2", "UV3", "UV4", "UV5"];
 
   function $(id) { return document.getElementById(id); }
@@ -77,46 +71,287 @@
     }
   }
 
-  function fillBoards(containerId, names) {
-    var box = $(containerId);
+  function defaultColorForName(name) {
+    return PROCESS_RE.test(String(name || "")) ? "gray" : "cmyk";
+  }
+
+  function applyColorToggle(btn, color) {
+    var isGray = color === "gray";
+    btn.setAttribute("data-color", isGray ? "gray" : "cmyk");
+    btn.setAttribute("aria-pressed", isGray ? "true" : "false");
+    btn.textContent = isGray ? "灰度" : "四色";
+  }
+
+  function makeColorToggle(itemName, initialColor, onToggle) {
+    var btn = document.createElement("button");
+    btn.type = "button";
+    btn.className = "color-toggle";
+    btn.setAttribute("aria-label", itemName + " 色彩模式（点击切换四色或灰度）");
+    btn.title = "点击切换四色 / 灰度";
+    applyColorToggle(btn, initialColor);
+    btn.addEventListener("click", function () {
+      var next = btn.getAttribute("data-color") === "gray" ? "cmyk" : "gray";
+      applyColorToggle(btn, next);
+      if (onToggle) onToggle();
+    });
+    return btn;
+  }
+
+  function fillBoards(names) {
+    var box = $("ex-boards");
     box.textContent = "";
     if (!names.length) {
       var empty = document.createElement("p");
       empty.className = "empty-state";
       empty.textContent = "当前文档没有可导出的画板。";
       box.appendChild(empty);
+      return;
     }
-    var i, n;
-    for (i = 0; i < names.length; i++) {
+    names.forEach(function (boardName, i) {
       var row = document.createElement("div");
       row.className = "board";
+      row.setAttribute("data-board-index", String(i));
+
+      var body = document.createElement("div");
+      body.className = "board-body";
+
       var label = document.createElement("label");
-      label.className = "check";
+      label.className = "check board-check";
       var input = document.createElement("input");
       input.type = "checkbox";
-      input.setAttribute("data-name", names[i]);
+      input.className = "board-export-input";
+      input.setAttribute("data-name", boardName);
       label.appendChild(input);
       var name = document.createElement("span");
       name.className = "board-name";
-      name.textContent = names[i];
-      name.title = names[i];
+      name.textContent = boardName;
+      name.title = boardName;
       label.appendChild(name);
+
+      var controls = document.createElement("div");
+      controls.className = "board-controls";
+      var colorBtn = makeColorToggle(boardName, defaultColorForName(boardName), syncExportSummary);
       var select = document.createElement("select");
+      select.className = "board-process";
       select.disabled = true;
-      select.setAttribute("aria-label", names[i] + " 工艺");
-      for (n = 0; n < processes.length; n++) {
+      select.setAttribute("aria-label", boardName + " 工艺");
+      for (var n = 0; n < processes.length; n++) {
         var option = document.createElement("option");
         option.textContent = processes[n];
         select.appendChild(option);
       }
+      controls.appendChild(colorBtn);
+      controls.appendChild(select);
+
       input.addEventListener("change", function () {
-        this.parentNode.parentNode.querySelector("select").disabled = !this.checked;
+        var on = this.checked;
+        row.classList.toggle("is-checked", on);
+        select.disabled = !on;
+        syncExportSummary();
       });
-      row.appendChild(YunLiExportPreview.button(i, names[i]));
-      row.appendChild(label);
-      row.appendChild(select);
+
+      body.appendChild(label);
+      body.appendChild(controls);
+      row.appendChild(YunLiExportPreview.button(i, boardName));
+      row.appendChild(body);
       box.appendChild(row);
+    });
+  }
+
+  function fillLayerScope(names) {
+    var sel = $("ex-layer-scope");
+    var keep = sel.value;
+    sel.textContent = "";
+    var all = document.createElement("option");
+    all.value = "all";
+    all.textContent = "全部画板";
+    sel.appendChild(all);
+    var active = document.createElement("option");
+    active.value = "active";
+    active.textContent = "当前画板";
+    sel.appendChild(active);
+    for (var i = 0; i < (names || []).length; i++) {
+      var opt = document.createElement("option");
+      opt.value = String(i);
+      opt.textContent = (i + 1) + ". " + names[i];
+      sel.appendChild(opt);
     }
+    if (keep && sel.querySelector('option[value="' + keep.replace(/"/g, '\\"') + '"]')) sel.value = keep;
+    else sel.value = "all";
+  }
+
+  function fillLayers(layers) {
+    var box = $("ex-layer-list");
+    box.textContent = "";
+    if (!layers.length) {
+      var empty = document.createElement("p");
+      empty.className = "empty-state";
+      empty.textContent = "当前文档没有可导出的图层。";
+      box.appendChild(empty);
+      return;
+    }
+    layers.forEach(function (layer) {
+      var row = document.createElement("div");
+      row.className = "layer-row";
+      row.setAttribute("data-layer-index", String(layer.index));
+
+      var exportLabel = document.createElement("label");
+      exportLabel.className = "check layer-export";
+      var exportInput = document.createElement("input");
+      exportInput.type = "checkbox";
+      exportInput.className = "layer-export-input";
+      exportInput.setAttribute("data-layer-index", String(layer.index));
+      exportInput.setAttribute("aria-label", "导出图层：" + layer.name);
+      exportLabel.appendChild(exportInput);
+      var name = document.createElement("span");
+      name.className = "board-name";
+      name.textContent = layer.name;
+      name.title = layer.name + (layer.visible ? "" : "（当前隐藏）") + (layer.locked ? "（已锁定）" : "");
+      exportLabel.appendChild(name);
+
+      var colorBtn = makeColorToggle(layer.name, defaultColorForName(layer.name), syncExportSummary);
+
+      var pinBtn = document.createElement("button");
+      pinBtn.type = "button";
+      pinBtn.className = "icon-button layer-pin";
+      pinBtn.setAttribute("aria-pressed", "false");
+      pinBtn.setAttribute("data-layer-index", String(layer.index));
+      pinBtn.setAttribute("data-layer-name", layer.name);
+      pinBtn.setAttribute("aria-label", "常驻图层：" + layer.name);
+      pinBtn.title = "钉住为常驻图层（按图层导出时始终显示此图层）";
+      pinBtn.appendChild(YunLiUI.icon("pin"));
+
+      exportInput.addEventListener("change", function () {
+        var on = this.checked;
+        row.classList.toggle("is-export", on);
+        if (on) {
+          pinBtn.setAttribute("aria-pressed", "false");
+          row.classList.remove("is-carry");
+        }
+        syncExportSummary();
+      });
+      pinBtn.addEventListener("click", function () {
+        var on = this.getAttribute("aria-pressed") !== "true";
+        this.setAttribute("aria-pressed", on ? "true" : "false");
+        row.classList.toggle("is-carry", on);
+        if (on) {
+          exportInput.checked = false;
+          row.classList.remove("is-export");
+        }
+        syncExportSummary();
+      });
+
+      row.appendChild(exportLabel);
+      row.appendChild(colorBtn);
+      row.appendChild(pinBtn);
+      box.appendChild(row);
+    });
+  }
+
+  function chosenExportLayers() {
+    var rows = $("ex-layer-list").querySelectorAll(".layer-row");
+    var picked = [];
+    for (var i = 0; i < rows.length; i++) {
+      var box = rows[i].querySelector(".layer-export-input");
+      if (!box || !box.checked) continue;
+      var colorBtn = rows[i].querySelector(".color-toggle");
+      var nameNode = rows[i].querySelector(".board-name");
+      picked.push({
+        index: Number(box.getAttribute("data-layer-index")),
+        name: nameNode ? nameNode.textContent : "",
+        color: colorBtn && colorBtn.getAttribute("data-color") === "gray" ? "gray" : "cmyk"
+      });
+    }
+    return picked;
+  }
+
+  function chosenCarryItems() {
+    var btns = $("ex-layer-list").querySelectorAll('.layer-pin[aria-pressed="true"]');
+    var picked = [];
+    for (var i = 0; i < btns.length; i++) {
+      picked.push({
+        index: Number(btns[i].getAttribute("data-layer-index")),
+        name: btns[i].getAttribute("data-layer-name") || ""
+      });
+    }
+    return picked;
+  }
+
+  function chosenCarryLayers() {
+    return chosenCarryItems().map(function (item) { return item.index; });
+  }
+
+  function syncExportSummary() {
+    var boards = chosenBoards();
+    var boardCount = boards.cmyk.length + boards.gray.length;
+    var layerCount = chosenExportLayers().length;
+    var carryItems = chosenCarryItems();
+    var carryCount = carryItems.length;
+
+    var boardsBadge = $("ex-tab-boards-count");
+    if (boardsBadge) {
+      boardsBadge.textContent = boardCount ? (" · " + boardCount) : "";
+      boardsBadge.hidden = !boardCount;
+    }
+    var boardSummary = $("ex-board-summary");
+    if (boardSummary) {
+      var bParts = [];
+      if (boards.cmyk.length) bParts.push("四色 " + boards.cmyk.length);
+      if (boards.gray.length) bParts.push("灰度 " + boards.gray.length);
+      boardSummary.textContent = bParts.length ? bParts.join(" · ") : "未选画板";
+    }
+    var layersBadge = $("ex-tab-layers-count");
+    if (layersBadge) {
+      var layerTotal = layerCount + carryCount;
+      layersBadge.textContent = layerTotal ? (" · " + layerTotal) : "";
+      layersBadge.hidden = !layerTotal;
+    }
+    var summary = $("ex-layer-summary");
+    if (summary) {
+      if (!layerCount && !carryCount) {
+        summary.textContent = "未选图层";
+      } else if (!layerCount && carryCount === 1) {
+        summary.textContent = "常驻：" + carryItems[0].name;
+      } else {
+        var parts = [];
+        if (layerCount) parts.push("导出 " + layerCount);
+        if (carryCount) parts.push("常驻 " + carryCount);
+        summary.textContent = parts.join(" · ");
+      }
+    }
+    var footHint = $("ex-foot-hint");
+    if (footHint) {
+      var hintText = "";
+      if (activeExportTab === "boards") {
+        hintText = boardCount ? ("已选 " + boardCount + " 个画板") : "LZW 压缩 · TIFF 输出";
+      } else {
+        var fmtLabel = ($("ex-layer-format") ? $("ex-layer-format").value : "tif").toUpperCase().replace("TIF", "TIFF");
+        var carryTail = carryCount === 1 ? (" · 常驻：" + carryItems[0].name) : (carryCount > 1 ? (" · 常驻 " + carryCount + " 层") : "");
+        hintText = (layerCount ? ("已选 " + layerCount + " 个图层 · " + fmtLabel) : ("图层 · " + fmtLabel + " 输出")) + carryTail;
+      }
+      footHint.textContent = hintText;
+      footHint.title = hintText;
+    }
+  }
+
+  function switchExportTab(tab) {
+    activeExportTab = (tab === "layers") ? "layers" : "boards";
+    var isBoards = activeExportTab === "boards";
+    var tabBoards = $("ex-tab-boards");
+    var tabLayers = $("ex-tab-layers");
+    var panelBoards = $("ex-panel-boards");
+    var panelLayers = $("ex-panel-layers");
+    if (tabBoards) tabBoards.setAttribute("aria-selected", isBoards ? "true" : "false");
+    if (tabLayers) tabLayers.setAttribute("aria-selected", isBoards ? "false" : "true");
+    if (panelBoards) panelBoards.hidden = !isBoards;
+    if (panelLayers) panelLayers.hidden = isBoards;
+    if (!isBoards) {
+      YunLiExportPreview.pause();
+    } else if (previewDirty && doc) {
+      YunLiExportPreview.refresh(doc);
+      previewDirty = false;
+    }
+    syncExportSummary();
   }
 
   function chosenSpots() {
@@ -127,16 +362,19 @@
     return names;
   }
 
-  function chosenBoards(containerId) {
-    var rows = $(containerId).querySelectorAll(".board");
-    var list = [];
-    var i;
-    for (i = 0; i < rows.length; i++) {
-      var box = rows[i].querySelector("input");
-      if (!box.checked) continue;
-      list.push({ name: box.getAttribute("data-name"), process: rows[i].querySelector("select").value });
+  function chosenBoards() {
+    var rows = $("ex-boards").querySelectorAll(".board");
+    var cmyk = [], gray = [];
+    for (var i = 0; i < rows.length; i++) {
+      var box = rows[i].querySelector(".board-export-input");
+      if (!box || !box.checked) continue;
+      var colorBtn = rows[i].querySelector(".color-toggle");
+      var sel = rows[i].querySelector(".board-process");
+      var entry = { name: box.getAttribute("data-name"), process: sel ? sel.value : "无" };
+      if (colorBtn && colorBtn.getAttribute("data-color") === "gray") gray.push(entry);
+      else cmyk.push(entry);
     }
-    return list;
+    return { cmyk: cmyk, gray: gray };
   }
 
   function loadDoc() {
@@ -145,17 +383,29 @@
       var file = document.getElementById("doc-name");
       if (file) file.textContent = data.name;
       if (!$("ex-folder").value && data.desktop) $("ex-folder").value = data.desktop;
-      var next = JSON.stringify([data.name, data.artboards, data.spots, data.selection]);
-      if (next !== signature) {
-        signature = next;
+      var boards = data.artboards || [];
+      var layers = data.layers || [];
+      var boardKey = JSON.stringify([data.name, boards]);
+      var spotKey = JSON.stringify([data.name, data.spots]);
+      var layerKey = JSON.stringify([data.name, layers]);
+      if (spotKey !== spotSig) {
+        spotSig = spotKey;
         fillSpots(data.spots || []);
-        fillBoards("ex-cmyk-boards", data.artboards || []);
-        fillBoards("ex-gray-boards", data.artboards || []);
+      }
+      if (boardKey !== boardSig) {
+        boardSig = boardKey;
+        fillBoards(boards);
+        fillLayerScope(boards);
+      }
+      if (layerKey !== layerSig) {
+        layerSig = layerKey;
+        fillLayers(layers);
       }
       syncMarkLocks();
+      syncExportSummary();
       var where = data.selection > 0 ? "已选中对象，按选区生成。" : "按画板生成。";
       setStatus("marks-status", data.name + " · " + where, "");
-      setStatus("export-status", data.name + " · " + (data.artboards || []).length + " 个画板", "");
+      setStatus("export-status", data.name + " · " + boards.length + " 个画板 · " + layers.length + " 个图层", "");
       $("marks-run").disabled = false;
       $("export-run").disabled = false;
       return data;
@@ -167,7 +417,14 @@
       if (name !== "export") YunLiExportPreview.pause();
       if (name !== "marks" && name !== "export" && name !== "home") return;
       loadDoc().then(function (data) {
-        if (name === "export") YunLiExportPreview.refresh(data);
+        if (name === "export") {
+          if (activeExportTab === "boards") {
+            YunLiExportPreview.refresh(data);
+            previewDirty = false;
+          } else {
+            previewDirty = true;
+          }
+        }
       }).catch(function (e) {
         YunLiExportPreview.pause();
         doc = null;
@@ -180,6 +437,23 @@
   };
 
   $("ex-refresh").addEventListener("click", function () { window.YunLiPages.enter("export"); });
+  $("ex-tab-boards").addEventListener("click", function () { switchExportTab("boards"); });
+  $("ex-tab-layers").addEventListener("click", function () { switchExportTab("layers"); });
+  $("ex-layer-format").addEventListener("change", syncExportSummary);
+  var exportTabList = document.querySelector(".export-modes");
+  if (exportTabList) {
+    exportTabList.addEventListener("keydown", function (ev) {
+      if (ev.key === "ArrowLeft" || ev.key === "Home") {
+        ev.preventDefault();
+        switchExportTab("boards");
+        $("ex-tab-boards").focus();
+      } else if (ev.key === "ArrowRight" || ev.key === "End") {
+        ev.preventDefault();
+        switchExportTab("layers");
+        $("ex-tab-layers").focus();
+      }
+    });
+  }
 
   ["mk-side", "mk-hot", "mk-bisect", "mk-info", "mk-sep"].forEach(function (id) {
     $(id).addEventListener("change", syncMarkLocks);
@@ -253,25 +527,54 @@
   $("export-run").addEventListener("click", function () {
     if (this.disabled) return;
     var folder = $("ex-folder").value.replace(/^\s+|\s+$/g, "");
-    var cmyk = chosenBoards("ex-cmyk-boards");
-    var gray = chosenBoards("ex-gray-boards");
     if (!folder) { setStatus("export-status", "请选择导出文件夹。", "err"); return; }
-    if (!cmyk.length && !gray.length) { setStatus("export-status", "请至少选择一个画板。", "err"); return; }
+
+    var isBoards = activeExportTab === "boards";
+    var pickedBoards = isBoards ? chosenBoards() : { cmyk: [], gray: [] };
+    var cmyk = pickedBoards.cmyk;
+    var gray = pickedBoards.gray;
+    var boardPpi = $("ex-board-ppi").value;
+    var boardAa = $("ex-board-aa").value;
+    var pickedLayers = isBoards ? [] : chosenExportLayers();
+    var layerExport = {
+      format: isBoards ? "tif" : $("ex-layer-format").value,
+      antialias: $("ex-layer-aa").value,
+      ppi: $("ex-layer-ppi").value,
+      scope: $("ex-layer-scope").value,
+      lzw: true,
+      layers: pickedLayers
+    };
+    var carryLayers = isBoards ? [] : chosenCarryLayers();
+
+    if (isBoards && !cmyk.length && !gray.length) {
+      setStatus("export-status", "请至少选择一个画板。", "err");
+      return;
+    }
+    if (!isBoards && !pickedLayers.length) {
+      setStatus("export-status", "请至少选择一个要导出的图层。", "err");
+      return;
+    }
+
     var button = this;
     button.disabled = true;
-    setStatus("export-status", "正在导出 TIFF…", "");
+    setStatus("export-status", "正在导出…", "");
     YunLiTool.request("export", {
       folder: folder,
       log: $("ex-log").checked,
-      cmyk: { lzw: true, ppi: $("ex-cmyk-ppi").value, antialias: $("ex-cmyk-aa").value, boards: cmyk },
-      gray: { lzw: true, ppi: $("ex-gray-ppi").value, antialias: $("ex-gray-aa").value, boards: gray }
-    }).then(function () {
-      setStatus("export-status", "TIFF 已导出。", "ok");
+      carryLayers: carryLayers,
+      layerExport: layerExport,
+      cmyk: { lzw: true, ppi: boardPpi, antialias: boardAa, boards: cmyk },
+      gray: { lzw: true, ppi: boardPpi, antialias: boardAa, boards: gray }
+    }).then(function (data) {
+      var total = (data && data.count) || (cmyk.length + gray.length + pickedLayers.length);
+      var carryText = carryLayers.length ? ("，常驻图层 " + carryLayers.length + " 层") : "";
+      setStatus("export-status", "已导出 " + total + " 个文件" + carryText + "。", "ok");
     }).catch(function (e) {
       setStatus("export-status", e.message, "err");
     }).then(function () { button.disabled = false; });
   });
 
   syncMarkLocks();
+  syncExportSummary();
   window.YunLiPages.enter(YunLiUI.route());
 })();

@@ -219,9 +219,17 @@ $refArgs = @(
     "/r:System.dll", "/r:System.Core.dll", "/r:System.Drawing.dll",
     "/r:System.Windows.Forms.dll", "/r:System.Web.Extensions.dll",
     "/r:System.IO.Compression.dll", "/r:System.IO.Compression.FileSystem.dll",
+    "/r:System.Xaml.dll",
     "/r:$libs\Microsoft.Web.WebView2.Core.dll",
     "/r:$libs\Microsoft.Web.WebView2.WinForms.dll"
 )
+# 按图层导出 JPG: 用系统自带 WPF 图像管线做 TIFF → CMYK/灰度 JPG(带精确 DPI), 零外部依赖
+$wpfDir = Join-Path (Split-Path $csc) "WPF"
+foreach ($wpfDll in @("PresentationCore.dll", "WindowsBase.dll")) {
+    $wpfPath = Join-Path $wpfDir $wpfDll
+    if (-not (Test-Path $wpfPath)) { throw "缺少 WPF 程序集: $wpfPath" }
+    $refArgs += "/r:$wpfPath"
+}
 # 识别档位 1(PP-OCRv5 server, ONNX Runtime): 运行时在 libs\ocr 时一并引用
 if (Test-Path (Join-Path $libs "ocr\Microsoft.ML.OnnxRuntime.dll")) {
     $refArgs += @(

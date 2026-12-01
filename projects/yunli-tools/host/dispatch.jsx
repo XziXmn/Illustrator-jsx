@@ -43,11 +43,27 @@ var YunLiTools = {
         for (i = 0; i < doc.spots.length; i++) take(doc.spots[i]);
         var selection = 0;
         try { selection = doc.selection ? doc.selection.length : 0; } catch (e0) {}
+        var layers = [];
+        for (i = 0; i < doc.layers.length; i++) {
+            var lyr = doc.layers[i];
+            var lname = "";
+            try { lname = String(lyr.name); } catch (eLn) { lname = "图层 " + (i + 1); }
+            layers.push({
+                index: i,
+                name: lname,
+                visible: !!lyr.visible,
+                locked: !!lyr.locked
+            });
+        }
+        var activeArtboard = 0;
+        try { activeArtboard = doc.artboards.getActiveArtboardIndex(); } catch (eAb) { activeArtboard = 0; }
         var desktop = "";
         try { desktop = Folder.desktop.fsName; } catch (e1) {}
         return {
             name: doc.name,
             artboards: boards,
+            layers: layers,
+            activeArtboard: activeArtboard,
             spots: spots,
             selection: selection,
             desktop: desktop
@@ -96,8 +112,11 @@ var YunLiTools = {
         var file = new File(YUNLI_HOST_DIR + "/export.jsx");
         if (!file.exists) throw new Error("找不到导出脚本。");
         $.global.YUNLI_EXPORT = payload || {};
+        $.global.YUNLI_EXPORT_RESULT = null;
         $.evalFile(file);
-        return { done: true };
+        var result = $.global.YUNLI_EXPORT_RESULT;
+        $.global.YUNLI_EXPORT_RESULT = null;
+        return result || { done: true };
     },
 
     // 专色百分比选择兜底(原生 IPC 不可用时使用)

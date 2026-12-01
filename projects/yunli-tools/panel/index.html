@@ -5,8 +5,8 @@
 <meta name="viewport" content="width=device-width,initial-scale=1">
 <meta http-equiv="Content-Security-Policy" content="default-src 'self'; img-src 'self' data:; style-src 'self'; script-src 'self' 'wasm-unsafe-eval'; worker-src 'self' blob:; connect-src 'self'; object-src 'none'">
 <title>YunLi 工具箱</title>
-<link rel="stylesheet" href="style.css?v=31">
-<link rel="stylesheet" href="font/style.css?v=31">
+<link rel="stylesheet" href="style.css?v=40">
+<link rel="stylesheet" href="font/style.css?v=40">
 <script src="js/theme-boot.js"></script>
 </head>
 <body>
@@ -75,18 +75,55 @@
 </main>
 <main id="view-export" class="page tool-page" aria-labelledby="export-title" data-layout="export" hidden>
   <div class="page-scroll">
-    <header class="page-heading"><h1 id="export-title">工艺导出</h1></header>
+    <header class="page-heading"><h1 id="export-title">文件导出</h1></header>
     <div class="sheet export-sheet">
-      <div class="export-context"><p id="export-status" class="status" role="status" aria-live="polite">正在读取文档…</p><button id="ex-refresh" class="icon-button" type="button" aria-label="刷新画板与缩略图" title="刷新画板与缩略图"></button></div>
-      <div class="export-destination">
-        <input id="ex-folder" aria-label="导出路径" placeholder="导出文件夹">
-        <button id="ex-browse" class="secondary" type="button">浏览</button>
-        <label class="check" title="同时生成导出日志"><input id="ex-log" type="checkbox">日志</label>
+      <div class="modes export-modes" role="tablist" aria-label="导出模式">
+        <button id="ex-tab-boards" class="secondary" type="button" role="tab" aria-selected="true" aria-controls="ex-panel-boards">画板<span id="ex-tab-boards-count" class="tab-count" hidden></span></button>
+        <button id="ex-tab-layers" class="secondary" type="button" role="tab" aria-selected="false" aria-controls="ex-panel-layers">图层<span id="ex-tab-layers-count" class="tab-count" hidden></span></button>
       </div>
-      <div id="export-channels"></div>
+      <div class="export-meta">
+        <div class="export-context"><p id="export-status" class="status" role="status" aria-live="polite">正在读取文档…</p><button id="ex-refresh" class="icon-button" type="button" aria-label="刷新画板与缩略图" title="刷新画板与缩略图"></button></div>
+        <div class="export-destination">
+          <input id="ex-folder" aria-label="导出路径" placeholder="导出文件夹">
+          <button id="ex-browse" class="secondary" type="button">浏览</button>
+          <label class="check" title="同时生成导出日志"><input id="ex-log" type="checkbox">日志</label>
+        </div>
+      </div>
+      <div id="ex-panel-boards" class="export-tabpanel" role="tabpanel" aria-labelledby="ex-tab-boards">
+        <div class="export-workspace">
+          <section id="ex-board-params" class="zone export-params-zone">
+            <header class="channel-head"><h2>输出参数</h2></header>
+            <div class="export-param-grid">
+              <label class="field">抗锯齿<select id="ex-board-aa" aria-label="画板抗锯齿"><option>无</option><option>优化图稿</option><option selected>优化文字</option></select></label>
+              <label class="field">PPI<select id="ex-board-ppi" aria-label="画板 PPI"><option>72</option><option>150</option><option>300</option><option selected>360</option><option>600</option></select></label>
+            </div>
+          </section>
+          <section id="ex-boards-section" class="zone export-list-zone">
+            <header class="channel-head"><h2>文档画板</h2><span id="ex-board-summary" class="layer-summary">未选画板</span></header>
+            <div id="ex-boards" class="board-list"><p class="empty-state">连接文档后显示画板。</p></div>
+          </section>
+        </div>
+      </div>
+      <div id="ex-panel-layers" class="export-tabpanel" role="tabpanel" aria-labelledby="ex-tab-layers" hidden>
+        <div class="export-workspace">
+          <section id="ex-layer-params" class="zone export-params-zone">
+            <header class="channel-head"><h2>输出参数</h2></header>
+            <div class="export-param-grid">
+              <label class="field">格式<select id="ex-layer-format" aria-label="按图层导出格式"><option value="tif" selected>TIFF</option><option value="psd">PSD</option><option value="jpg">JPG</option></select></label>
+              <label class="field">PPI<select id="ex-layer-ppi" aria-label="按图层 PPI"><option>72</option><option>150</option><option>300</option><option selected>360</option><option>600</option></select></label>
+              <label class="field">抗锯齿<select id="ex-layer-aa" aria-label="按图层抗锯齿"><option>无</option><option>优化图稿</option><option selected>优化文字</option></select></label>
+              <label class="field">画板<select id="ex-layer-scope" aria-label="按图层导出画板范围"><option value="all" selected>全部画板</option><option value="active">当前画板</option></select></label>
+            </div>
+          </section>
+          <section id="ex-layers-section" class="zone export-list-zone">
+            <header class="channel-head"><h2>文档图层</h2><span id="ex-layer-summary" class="layer-summary">未选图层</span></header>
+            <div id="ex-layer-list" class="layer-list"><p class="empty-state">连接文档后显示图层。</p></div>
+          </section>
+        </div>
+      </div>
     </div>
   </div>
-  <div class="page-foot"><div class="page-actions"><p class="hint">TIFF 批量输出</p><button id="export-run" class="primary" type="button" disabled>导出 TIFF</button></div></div>
+  <div class="page-foot"><div class="page-actions"><p id="ex-foot-hint" class="hint">LZW 压缩 · TIFF 输出</p><button id="export-run" class="primary" type="button" disabled>开始导出</button></div></div>
 </main>
 <main id="view-pdf" class="page tool-page" aria-labelledby="pdf-title" hidden>
   <div class="page-scroll">
@@ -119,7 +156,8 @@
         <div class="stack spot-checks">
           <label class="check" title="每格独立矩形蒙版，不整体编组"><input id="sp-mask" type="checkbox" checked>套用矩形蒙版</label>
           <label class="check" title="跳过与位图无重叠的矩形刀线框"><input id="sp-skip" type="checkbox" checked>跳过无重叠框</label>
-          <label class="check" title="分切完成后隐藏原始位图"><input id="sp-hide" type="checkbox" checked>隐藏原位图</label>
+          <label class="check" title="分切完成后删除原始位图（支持 Ctrl+Z 撤销）"><input id="sp-delete" type="checkbox" checked>删除原图</label>
+          <label class="check" title="分切完成后隐藏原始位图"><input id="sp-hide" type="checkbox">隐藏原位图</label>
         </div>
       </section>
     </div>
@@ -184,28 +222,15 @@
   <div id="preview-stage" class="preview-stage"><img id="preview-image" alt="画板内容" hidden></div>
   <div class="preview-foot"><span class="hint">画板内容预览</span><button id="preview-scale" class="secondary" type="button" disabled>原尺寸</button></div>
 </dialog>
-<!-- 两个通道共用模板与控件尺寸，窄窗口上下排列，宽窗口并排。 -->
-<template id="export-channel">
-  <section class="zone export-channel">
-    <header class="channel-head"><h2></h2></header>
-    <div class="channel-settings">
-      <div class="paramline">
-        <label class="field">抗锯齿<select data-id="aa"><option>无</option><option>优化图稿</option><option selected>优化文字</option></select></label>
-        <label class="field">PPI<select data-id="ppi"><option>72</option><option>150</option><option>300</option><option selected>360</option><option>600</option></select></label>
-      </div>
-    </div>
-    <div data-id="boards" class="board-list"><p class="empty-state">连接文档后显示画板。</p></div>
-  </section>
-</template>
-<script src="js/bridge.js?v=33"></script>
-<script src="js/tool-bridge.js?v=33"></script>
-<script src="js/nav.js?v=33"></script>
-<script src="js/update.js?v=33"></script>
-<script src="js/font-loader.js?v=33"></script>
-<script src="js/home.js?v=33"></script>
-<script src="js/export-preview.js?v=33"></script>
-<script src="js/tools.js?v=33"></script>
-<script src="js/pdf.js?v=33"></script>
-<script src="js/spot-tools.js?v=33"></script>
+<script src="js/bridge.js?v=40"></script>
+<script src="js/tool-bridge.js?v=40"></script>
+<script src="js/nav.js?v=40"></script>
+<script src="js/update.js?v=40"></script>
+<script src="js/font-loader.js?v=40"></script>
+<script src="js/home.js?v=40"></script>
+<script src="js/export-preview.js?v=40"></script>
+<script src="js/tools.js?v=40"></script>
+<script src="js/pdf.js?v=40"></script>
+<script src="js/spot-tools.js?v=40"></script>
 </body>
 </html>

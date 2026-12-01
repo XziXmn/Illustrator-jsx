@@ -35,6 +35,14 @@
       if (action === "inspect") return reply(message, {
         name: "包装印刷项目-多画板与专色-UI验证示例.ai",
         artboards: ["正面包装", "背面包装", "侧面包装", "长名称画板-工艺分色与白墨输出验证-04"],
+        layers: [
+          { index: 0, name: "印刷标记", visible: true, locked: false },
+          { index: 1, name: "四色图稿", visible: true, locked: false },
+          { index: 2, name: "烫金", visible: true, locked: false },
+          { index: 3, name: "局部UV", visible: false, locked: false },
+          { index: 4, name: "长名称工艺图层-用于验证窄窗省略与滚动表现", visible: true, locked: true }
+        ],
+        activeArtboard: 0,
         spots: ["烫金", "白墨", "PANTONE 1205 C"], selection: 0, desktop: "C:\\UI-preview"
       });
       if (action === "pickFolder") return reply(message, { path: "C:\\UI-preview\\TIFF" });
@@ -55,18 +63,29 @@
         drawing.fillText("UI 预览示例 " + (index + 1), canvas.width * .08, canvas.height * .73);
         return reply(message, { image: canvas.toDataURL("image/png"), index: index });
       }
-      if (action === "export") document.documentElement.setAttribute("data-ui-export", JSON.stringify(message.payload.payload));
-      if (action === "marks" || action === "export") return reply(message, { done: true });
+      if (action === "export") {
+        document.documentElement.setAttribute("data-ui-export", JSON.stringify(message.payload.payload));
+        var layerCount = message.payload.payload.layerExport && message.payload.payload.layerExport.layers ? message.payload.payload.layerExport.layers.length : 0;
+        return reply(message, { done: true, count: 2 + layerCount });
+      }
+      if (action === "marks") return reply(message, { done: true });
       if (action === "splitInspect") return reply(message, {
         rasterCount: 1, rectCount: 50, placedCount: 0, overlapCount: 50,
         width: 4800, height: 3600, bitsPerPixel: 16, hasAlpha: true, dpiX: 600, dpiY: 600,
-        colorSpace: "灰度(带透明)", spot: "烫金", tint: 100
+        colorSpace: "灰度(带透明)", spot: "烫金", tint: 100,
+        targetLayer: "刀线", targetLayerCount: 1
       });
-      if (action === "splitRun") return reply(message, {
-        count: 50, skipped: 0, width: 4800, height: 3600, dpi: 600,
-        applyMask: !!(message.payload.payload && message.payload.payload.applyMask),
-        elapsedMs: 120, layer: "图片分切_烫金", spot: "烫金", colorSpace: "灰度(带透明)"
-      });
+      if (action === "splitRun") {
+        var sp = message.payload.payload || {};
+        document.documentElement.setAttribute("data-ui-split", JSON.stringify(sp));
+        return reply(message, {
+          count: 50, skipped: 0, width: 4800, height: 3600, dpi: 600,
+          applyMask: !!sp.applyMask,
+          deletedSource: !!sp.deleteSource,
+          hiddenSource: !sp.deleteSource && !!sp.hideSource,
+          elapsedMs: 120, layer: "刀线", layerCount: 1, spot: "烫金", colorSpace: "灰度(带透明)"
+        });
+      }
       if (action === "batchMaskInspect") return reply(message, {
         dieCutCount: 12, contentCount: 14, matchedDieCuts: 12, sharedContents: 2, usedMode: "nofill"
       });

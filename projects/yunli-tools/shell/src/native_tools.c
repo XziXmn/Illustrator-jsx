@@ -467,7 +467,7 @@ typedef struct {
     void *pad4_5[2];                                               /* 4..5 */
     AIErr (*InsertLayer)(AILayerHandle layer, int16_t paintOrder, AILayerHandle *newLayer); /* 6 */
     void *DeleteLayer;                                             /* 7 */
-    void *GetLayerTitle;                                           /* 8 */
+    AIErr (*GetLayerTitle)(AILayerHandle layer, UStr *title);       /* 8 */
     AIErr (*SetLayerTitle)(AILayerHandle layer, const UStr *title);/* 9 */
     void *pad10_11[2];                                             /* 10..11 */
     AIErr (*GetLayerVisible)(AILayerHandle layer, AIBoolean *vis); /* 12 */
@@ -952,6 +952,54 @@ static void GetRasterSpotInfo(AIArtHandle raster, char *spotOut, int spotCap, do
     }
 }
 
+static AILayerHandle SplitArtLayer(AIArtHandle art, AILayerHandle fallback)
+{
+    AILayerHandle layer = NULL;
+    return N.art->GetLayerOfArt(art, &layer) == 0 && layer ? layer : fallback;
+}
+
+static void GetLayerTitleUtf8(AILayerHandle layer, char *out, int cap)
+{
+    out[0] = '\0';
+    if (!layer) return;
+    UStr title = {0};
+    if (N.layer->GetLayerTitle(layer, &title) == 0) UStrToUtf8(&title, out, cap);
+    if (title.fImpl) N.ustr->Destroy(&title);
+}
+
+static AIArtHandle FindLayerTopChild(AIArtHandle art, AIArtHandle layerRoot)
+{
+    for (int depth = 0; art && depth < 256; depth++) {
+        AIArtHandle parent = NULL;
+        if (N.art->GetArtParent(art, &parent) != 0 || parent == art) break;
+        if (parent == layerRoot) return art;
+        art = parent;
+    }
+    return NULL;
+}
+
+static void SummarizeLayerNames(const AILayerHandle *layers, int count,
+                                char *out, int cap, int *uniqueCountOut)
+{
+    AILayerHandle first = NULL;
+    int unique = 0;
+    for (int i = 0; i < count; i++) {
+        if (!layers[i]) continue;
+        int j = 0;
+        while (j < i && layers[j] != layers[i]) j++;
+        if (j < i) continue;
+        if (!first) first = layers[i];
+        unique++;
+    }
+    GetLayerTitleUtf8(first, out, cap);
+    if (!out[0]) snprintf(out, (size_t)cap, "原图层");
+    if (unique > 1) {
+        size_t len = strlen(out);
+        snprintf(out + len, (size_t)cap - len, " 等 %d 个图层", unique);
+    }
+    *uniqueCountOut = unique;
+}
+
 /* ---------------- 命令 1: splitInspect ---------------- */
 
 static void HandleSplitInspect(StrBuf *out)
@@ -1008,6 +1056,22 @@ static void HandleSplitInspect(StrBuf *out)
         SbAppend(out, ",\"spot\":");
         SbAppendJsonStr(out, spotName);
         SbAppendFmt(out, ",\"tint\":%.1f", tint);
+        if (rects.count > 0) {
+            AILayerHandle *layers = malloc((size_t)rects.count * sizeof(*layers));
+            if (layers) {
+                AILayerHandle srcLayer = SplitArtLayer(r, NULL);
+                for (int i = 0; i < rects.count; i++) {
+                    layers[i] = SplitArtLayer(rects.items[i], srcLayer);
+                }
+                char title[1056];
+                int layerCount;
+                SummarizeLayerNames(layers, rects.count, title, sizeof(title), &layerCount);
+                SbAppend(out, ",\"targetLayer\":");
+                SbAppendJsonStr(out, title);
+                SbAppendFmt(out, ",\"targetLayerCount\":%d", layerCount);
+                free(layers);
+            }
+        }
     }
 
     SbAppend(out, "}}");
@@ -1017,10 +1081,22 @@ static void HandleSplitInspect(StrBuf *out)
 
 /* ---------------- 命令 2: splitRun (原生像素级无损裁切) ---------------- */
 
+typedef struct {
+    AIRealRect    bounds;
+    AIArtHandle   art;
+    AILayerHandle layer;
+} SplitRectItem;
+
+typedef struct {
+    AILayerHandle layer;
+    AIArtHandle   layerRoot;
+    AIArtHandle   prevArt;
+} SplitLayerSlot;
+
 static int CmpRectBounds(const void *pa, const void *pb)
 {
-    const AIRealRect *a = (const AIRealRect *)pa;
-    const AIRealRect *b = (const AIRealRect *)pb;
+    const AIRealRect *a = &((const SplitRectItem *)pa)->bounds;
+    const AIRealRect *b = &((const SplitRectItem *)pb)->bounds;
     if (fabs(a->top - b->top) > 5.0) return (b->top > a->top) ? 1 : -1;
     if (a->left < b->left) return -1;
     if (a->left > b->left) return 1;
@@ -1164,7 +1240,9 @@ static void HandleSplitRun(const char *reqJson, StrBuf *out)
 
     int padPx      = (int)JsonGetNum(reqJson, "padPx", 2.0);
     int applyMask  = JsonGetBool(reqJson, "applyMask", 1);
-    int hideSource = JsonGetBool(reqJson, "hideSource", 1);
+    /* 旧版面板只传 hideSource，仍按旧请求的方式处理原图。 */
+    int deleteSource = JsonGetBool(reqJson, "deleteSource", !JsonFindKey(reqJson, "hideSource"));
+    int hideSource   = JsonGetBool(reqJson, "hideSource", 0);
     int skipEmpty  = JsonGetBool(reqJson, "skipEmpty", 1);
     if (padPx < 0) padPx = 0;
     if (padPx > 64) padPx = 64;
@@ -1223,21 +1301,27 @@ static void HandleSplitRun(const char *reqJson, StrBuf *out)
     }
     double ySign = CalibrateRasterYSign(&srcMat, srcW, srcH, &srcBounds);
 
-    /* 提取并排序所有闭合矩形的几何边界(不含描边宽度) */
-    AIRealRect *rlist = (AIRealRect *)malloc((size_t)rects.count * sizeof(AIRealRect));
-    if (!rlist) {
+    /* 排序时保留每条刀线的对象与所在图层。 */
+    SplitRectItem *rlist = malloc((size_t)rects.count * sizeof(*rlist));
+    SplitLayerSlot *slots = calloc((size_t)rects.count, sizeof(*slots));
+    AILayerHandle *usedLayers = malloc((size_t)rects.count * sizeof(*usedLayers));
+    if (!rlist || !slots || !usedLayers) {
+        free(rlist); free(slots); free(usedLayers);
         SbAppend(out, "{\"ok\":false,\"error\":\"内存不足。\"}");
         ArtVecFree(&rasters); ArtVecFree(&rects);
         return;
     }
+    AILayerHandle srcLayer = SplitArtLayer(srcArt, NULL);
     int rcount = 0;
     for (int i = 0; i < rects.count; i++) {
-        AIRealRect rb;
-        if (N.art->GetArtTransformBounds(rects.items[i], NULL, kVisibleBounds | kNoStrokeBounds, &rb) == 0) {
-            rlist[rcount++] = rb;
+        AIArtHandle art = rects.items[i];
+        AIRealRect bounds;
+        if (N.art->GetArtTransformBounds(art, NULL, kVisibleBounds | kNoStrokeBounds, &bounds) == 0) {
+            rlist[rcount++] = (SplitRectItem){ bounds, art, SplitArtLayer(art, srcLayer) };
         }
     }
-    qsort(rlist, (size_t)rcount, sizeof(AIRealRect), CmpRectBounds);
+    qsort(rlist, (size_t)rcount, sizeof(*rlist), CmpRectBounds);
+    int slotCount = 0, usedCount = 0;
 
     /* 读取原图的色彩空间、叠印、混合模式、不透明度与样式 */
     AIColorSpaceObj srcCS = {0};
@@ -1271,27 +1355,6 @@ static void HandleSplitRun(const char *reqJson, StrBuf *out)
         if (uRedo.fImpl) N.ustr->Destroy(&uRedo);
     }
 
-    /* 创建顶部输出图层 */
-    AILayerHandle outLayer = NULL;
-    AIArtHandle   layerRoot = NULL;
-    if (N.layer->InsertLayer(NULL, kPlaceAboveAll, &outLayer) != 0 || !outLayer) {
-        if (hasCS) N.cs->DeleteColorSpace(&srcCS);
-        free(rlist); ArtVecFree(&rasters); ArtVecFree(&rects);
-        SbAppend(out, "{\"ok\":false,\"error\":\"无法新建输出图层。\"}");
-        return;
-    }
-    char layerTitle[320];
-    if (spotName[0]) snprintf(layerTitle, sizeof(layerTitle), "图片分切_%s", spotName);
-    else snprintf(layerTitle, sizeof(layerTitle), "图片分切");
-    UStr uTitle = {0};
-    if (Utf8ToUStr(layerTitle, &uTitle)) {
-        N.layer->SetLayerTitle(outLayer, &uTitle);
-        N.ustr->Destroy(&uTitle);
-    }
-    N.layer->SetLayerVisible(outLayer, 1);
-    N.layer->SetLayerEditable(outLayer, 1);
-    N.art->GetFirstArtOfLayer(outLayer, &layerRoot);
-
     /* 无填充无描边的纯净蒙版路径样式 */
     AIPathStyle emptyStyle;
     memset(&emptyStyle, 0, sizeof(emptyStyle));
@@ -1305,7 +1368,8 @@ static void HandleSplitRun(const char *reqJson, StrBuf *out)
     AIErr lastErr = 0;
 
     for (int i = 0; i < rcount; i++) {
-        AIRealRect rb = rlist[i];
+        SplitRectItem item = rlist[i];
+        AIRealRect rb = item.bounds;
         if (skipEmpty && !RectsIntersect(&rb, &srcBounds)) {
             skipped++;
             continue;
@@ -1345,18 +1409,59 @@ static void HandleSplitRun(const char *reqJson, StrBuf *out)
             continue;
         }
 
-        AIArtHandle container = layerRoot;
+        AILayerHandle targetLayer = item.layer;
+        SplitLayerSlot *slot = NULL;
+        while (targetLayer) {
+            int index = 0;
+            while (index < slotCount && slots[index].layer != targetLayer) index++;
+            slot = &slots[index];
+            if (index < slotCount) break;
+
+            AIArtHandle layerRoot = NULL;
+            if (N.art->GetFirstArtOfLayer(targetLayer, &layerRoot) == 0 && layerRoot) {
+                slot->layer = targetLayer;
+                slot->layerRoot = layerRoot;
+                slotCount++;
+                break;
+            }
+            slot = NULL;
+            targetLayer = targetLayer == srcLayer ? NULL : srcLayer;
+        }
+        if (!slot || !IsArtVisibleAndUnlocked(slot->layerRoot)) {
+            lastErr = -1;
+            break;
+        }
+
+        int16_t placeOrder = kPlaceInsideOnBottom;
+        AIArtHandle placePrep = slot->layerRoot;
+        if (slot->prevArt) {
+            placeOrder = kPlaceBelow;
+            placePrep = slot->prevArt;
+        } else {
+            int sameLayer = targetLayer == srcLayer;
+            AIArtHandle anchor = FindLayerTopChild(sameLayer ? srcArt : item.art, slot->layerRoot);
+            if (anchor) {
+                placeOrder = sameLayer ? kPlaceAbove : kPlaceBelow;
+                placePrep = anchor;
+            }
+        }
+
         AIArtHandle grp = NULL;
         if (applyMask) {
-            lastErr = N.art->NewArt(kGroupArt, kPlaceInsideOnBottom, layerRoot, &grp);
-            if (lastErr != 0 || !grp) break;
-            container = grp;
+            lastErr = N.art->NewArt(kGroupArt, placeOrder, placePrep, &grp);
+            if (lastErr != 0 || !grp) {
+                if (grp) N.art->DisposeArt(grp);
+                if (lastErr == 0) lastErr = -1;
+                break;
+            }
         }
 
         AIArtHandle dstArt = NULL;
-        lastErr = N.art->NewArt(kRasterArt, kPlaceInsideOnBottom, container, &dstArt);
+        lastErr = N.art->NewArt(kRasterArt, grp ? kPlaceInsideOnBottom : placeOrder,
+                                grp ? grp : placePrep, &dstArt);
         if (lastErr != 0 || !dstArt) {
-            if (grp) N.art->DisposeArt(grp);
+            if (grp || dstArt) N.art->DisposeArt(grp ? grp : dstArt);
+            if (lastErr == 0) lastErr = -1;
             break;
         }
 
@@ -1371,7 +1476,7 @@ static void HandleSplitRun(const char *reqJson, StrBuf *out)
 
         lastErr = N.raster->SetRasterInfo(dstArt, &dstRec);
         if (lastErr == 0 && hasCS) {
-            N.raster->SetColorSpaceInfo(dstArt, &srcCS);
+            lastErr = N.raster->SetColorSpaceInfo(dstArt, &srcCS);
         }
         if (lastErr == 0) {
             lastErr = CopyRasterRegionLossless(srcArt, dstArt, &srcRec, px0, py0, cropW, cropH, numChannels);
@@ -1387,16 +1492,20 @@ static void HandleSplitRun(const char *reqJson, StrBuf *out)
         double dy = ySign * (double)py0;
         dstMat.tx = srcMat.a * dx + srcMat.c * dy + srcMat.tx;
         dstMat.ty = srcMat.b * dx + srcMat.d * dy + srcMat.ty;
-        N.raster->SetRasterMatrix(dstArt, &dstMat);
+        lastErr = N.raster->SetRasterMatrix(dstArt, &dstMat);
 
         /* 无损搬运专色填充/外观/透明蒙版/叠印/混合模式/不透明度 */
-        N.art->TransferAttributes(srcArt, dstArt, kTransferStyle | kTransferOpacityMask);
-        if (hasOverprint) N.raster->SetOverprint(dstArt, srcOverprint);
-        if (N.blend) {
-            N.blend->SetBlendingMode(dstArt, srcBlendMode);
-            N.blend->SetOpacity(dstArt, srcOpacity);
+        if (lastErr == 0) lastErr = N.art->TransferAttributes(srcArt, dstArt, kTransferStyle | kTransferOpacityMask);
+        if (lastErr == 0 && hasOverprint) lastErr = N.raster->SetOverprint(dstArt, srcOverprint);
+        if (lastErr == 0 && N.blend) {
+            lastErr = N.blend->SetBlendingMode(dstArt, srcBlendMode);
+            if (lastErr == 0) lastErr = N.blend->SetOpacity(dstArt, srcOpacity);
         }
-        N.art->SetArtBounds(dstArt);
+        if (lastErr == 0) lastErr = N.art->SetArtBounds(dstArt);
+        if (lastErr != 0) {
+            N.art->DisposeArt(grp ? grp : dstArt);
+            break;
+        }
 
         char nameBuf[64];
         snprintf(nameBuf, sizeof(nameBuf), "卡位_%02d", created + 1);
@@ -1406,36 +1515,57 @@ static void HandleSplitRun(const char *reqJson, StrBuf *out)
             N.ustr->Destroy(&uName);
         }
 
-        if (applyMask && grp) {
+        if (grp) {
             AIArtHandle maskPath = NULL;
-            if (N.art->NewArt(kPathArt, kPlaceInsideOnTop, grp, &maskPath) == 0 && maskPath) {
+            lastErr = N.art->NewArt(kPathArt, kPlaceInsideOnTop, grp, &maskPath);
+            if (lastErr == 0 && !maskPath) lastErr = -1;
+            if (lastErr == 0) {
                 AIPathSegment segs[4];
                 double xs[4] = { rb.left, rb.right, rb.right, rb.left };
                 double ys[4] = { rb.top,  rb.top,   rb.bottom, rb.bottom };
-                for (int s = 0; s < 4; s++) {
-                    segs[s].p.h = segs[s].in.h = segs[s].out.h = xs[s];
-                    segs[s].p.v = segs[s].in.v = segs[s].out.v = ys[s];
-                    segs[s].corner = 1;
+                for (int k = 0; k < 4; k++) {
+                    segs[k].p.h = segs[k].in.h = segs[k].out.h = xs[k];
+                    segs[k].p.v = segs[k].in.v = segs[k].out.v = ys[k];
+                    segs[k].corner = 1;
                 }
-                N.path->SetPathSegmentCount(maskPath, 4);
-                N.path->SetPathSegments(maskPath, 0, 4, segs);
-                N.path->SetPathClosed(maskPath, 1);
-                N.style->SetPathStyle(maskPath, &emptyStyle);
-                /* AI SDK 要求: 必须先将组标记为剪切组, 再给顶层路径设置 kArtIsClipMask */
-                N.group->SetGroupClipped(grp, 1);
-                N.art->SetArtUserAttr(maskPath, kArtIsClipMask, kArtIsClipMask);
-                N.art->SetArtBounds(maskPath);
-                N.art->SetArtBounds(grp);
+                lastErr = N.path->SetPathSegmentCount(maskPath, 4);
+                if (lastErr == 0) lastErr = N.path->SetPathSegments(maskPath, 0, 4, segs);
+                if (lastErr == 0) lastErr = N.path->SetPathClosed(maskPath, 1);
+                if (lastErr == 0) lastErr = N.style->SetPathStyle(maskPath, &emptyStyle);
+                /* 先将组标记为剪切组，再为顶层路径设置剪切标记。 */
+                if (lastErr == 0) lastErr = N.group->SetGroupClipped(grp, 1);
+                if (lastErr == 0) lastErr = N.art->SetArtUserAttr(maskPath, kArtIsClipMask, kArtIsClipMask);
+                if (lastErr == 0) lastErr = N.art->SetArtBounds(maskPath);
+                if (lastErr == 0) lastErr = N.art->SetArtBounds(grp);
+            }
+            if (lastErr != 0) {
+                N.art->DisposeArt(grp);
+                break;
             }
         }
+        if (!slot->prevArt) usedLayers[usedCount++] = targetLayer;
+        slot->prevArt = grp ? grp : dstArt;
         created++;
     }
 
+    char layerTitle[1056];
+    int usedLayerCount;
+    SummarizeLayerNames(usedLayers, usedCount, layerTitle, sizeof(layerTitle), &usedLayerCount);
     if (hasCS) N.cs->DeleteColorSpace(&srcCS);
+    free(usedLayers);
+    free(slots);
     free(rlist);
 
-    if (hideSource && created > 0) {
-        N.art->SetArtUserAttr(srcArt, kArtHidden, kArtHidden);
+    int deletedSource = 0, hiddenSource = 0;
+    AIErr sourceErr = 0;
+    if (lastErr == 0 && created > 0) {
+        if (deleteSource) {
+            sourceErr = N.art->DisposeArt(srcArt);
+            deletedSource = sourceErr == 0;
+        } else if (hideSource) {
+            sourceErr = N.art->SetArtUserAttr(srcArt, kArtHidden, kArtHidden);
+            hiddenSource = sourceErr == 0;
+        }
     }
     N.match->DeselectAll();
     N.doc->RedrawDocument();
@@ -1451,6 +1581,9 @@ static void HandleSplitRun(const char *reqJson, StrBuf *out)
         SbAppendFmt(out, "\"count\":%d,\"skipped\":%d,\"width\":%d,\"height\":%d,\"dpi\":%.1f,\"applyMask\":%s,\"elapsedMs\":%lu,\"layer\":",
             created, skipped, srcW, srcH, dpi, applyMask ? "true" : "false", (unsigned long)elapsed);
         SbAppendJsonStr(out, layerTitle);
+        SbAppendFmt(out, ",\"layerCount\":%d,\"deletedSource\":%s,\"hiddenSource\":%s,\"partial\":%s",
+            usedLayerCount, deletedSource ? "true" : "false", hiddenSource ? "true" : "false", lastErr ? "true" : "false");
+        if (sourceErr != 0) SbAppend(out, ",\"sourceActionFailed\":true");
         SbAppend(out, ",\"spot\":");
         SbAppendJsonStr(out, spotName);
         SbAppend(out, ",\"colorSpace\":");

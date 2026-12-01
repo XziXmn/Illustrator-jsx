@@ -18,6 +18,7 @@
     close:'<path d="m6 6 12 12M6 18 18 6"/>',
     image:'<rect x="3" y="3" width="18" height="18" rx="3"/><circle cx="8" cy="8" r="1"/><path d="m3 16 5-5 4 4 4-5 5 6"/>',
     refresh:'<path d="M20 8a8 8 0 1 0 0 8M20 3v5h-5"/>',
+    pin:'<g transform="rotate(38 12 12)"><path d="M12 15v6"/><path d="M8 3h8l-1.5 2v5.5L17 13v2H7v-2l2.5-2.5V5L8 3Z"/></g>',
     moon:'<path d="M20.9 13A9 9 0 0 1 11 3.1 9 9 0 1 0 20.9 13Z"/>',
     sun:'<circle cx="12" cy="12" r="4"/><path d="M12 2v2m0 16v2M2 12h2m16 0h2M5 5l1.5 1.5m11 11L19 19M5 19l1.5-1.5m11-11L19 5"/>'
   };
@@ -35,7 +36,7 @@
   var data = { groups:[
     { id:"prepress", title:"印前制作", items:[
       { id:"marks", title:"印刷标记", desc:"角线、马克点、分色与文档信息", view:"marks" },
-      { id:"export", title:"工艺导出", desc:"按画板批量导出四色与工艺 TIFF", view:"export" },
+      { id:"export", title:"文件导出", desc:"按画板或图层导出四色、工艺 TIFF、PSD、JPG，可指定常驻图层", view:"export" },
       { id:"check", title:"印前检查", desc:"上机前检查稿件", disabled:true },
       { id:"pdf", title:"PDF 转曲", desc:"用预览数据去掉缺字体和缺图片", view:"pdf" }
     ] },

@@ -23,6 +23,12 @@
     $("sp-pad").disabled = !$("sp-mask").checked;
   }
   $("sp-mask").addEventListener("change", syncSplitControls);
+  $("sp-delete").addEventListener("change", function () {
+    if (this.checked) $("sp-hide").checked = false;
+  });
+  $("sp-hide").addEventListener("change", function () {
+    if (this.checked) $("sp-delete").checked = false;
+  });
   syncSplitControls();
 
   function refreshSplit() {
@@ -35,7 +41,8 @@
       if (rc === 1 && pc > 0) {
         var spotInfo = data.spot ? (" · 专色：" + data.spot) : "";
         var dpi = data.dpiX ? Math.round(data.dpiX) : 72;
-        $("split-meta").textContent = data.width + "×" + data.height + " px · 约 " + dpi + " DPI · " + (data.colorSpace || "位图") + spotInfo;
+        var targetLayer = data.targetLayer ? "目标图层：" + data.targetLayer + " · " : "";
+        $("split-meta").textContent = targetLayer + data.width + "×" + data.height + " px · 约 " + dpi + " DPI · " + (data.colorSpace || "位图") + spotInfo;
         setStatus("split-status", "已识别 1 张位图与 " + pc + " 个矩形（相交 " + (data.overlapCount || 0) + " 个）。", "ok");
         $("split-run").disabled = false;
       } else if (rc === 0 && pl > 0) {
@@ -77,13 +84,18 @@
       padPx: pad,
       applyMask: $("sp-mask").checked,
       skipEmpty: $("sp-skip").checked,
+      deleteSource: $("sp-delete").checked,
       hideSource: $("sp-hide").checked
     }).then(function (data) {
       ignoreSelUntil = Date.now() + 800;
       var skipText = data.skipped > 0 ? ("，跳过 " + data.skipped + " 个无重叠框") : "";
       var sec = data.elapsedMs ? ("（" + (data.elapsedMs / 1000).toFixed(2) + "s）") : "";
-      setStatus("split-status", "已完成：生成 " + data.count + " 个" + (data.applyMask ? "独立蒙版" : "独立位图") + skipText + sec, "ok");
-      $("split-meta").textContent = "图层：" + (data.layer || "图片分切") + " · 原图 " + data.width + "×" + data.height + " px · " + (data.colorSpace || "位图");
+      var sourceText = data.deletedSource ? "，已删原图" : data.hiddenSource ? "，已隐藏原图" : "";
+      if (data.partial) sourceText = "，已保留原图";
+      if (data.sourceActionFailed) sourceText = "，原图处理失败";
+      var prefix = data.partial ? "部分完成：生成 " : "已完成：生成 ";
+      setStatus("split-status", prefix + data.count + " 个" + (data.applyMask ? "独立蒙版" : "独立位图") + skipText + sourceText + sec, data.partial || data.sourceActionFailed ? "err" : "ok");
+      $("split-meta").textContent = "图层：" + (data.layer || "原图层") + " · 原图 " + data.width + "×" + data.height + " px · " + (data.colorSpace || "位图");
     }).catch(function (e) {
       setStatus("split-status", e.message, "err");
     }).then(function () { splitBusy = false; btn.disabled = false; });

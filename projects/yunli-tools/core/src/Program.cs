@@ -26,6 +26,14 @@ using System.Text;
 using System.Threading;
 using System.Threading.Tasks;
 using System.Windows.Forms;
+// WPF 图像解码/编码(系统自带), 用于把 Illustrator 产出的大尺寸 TIFF 无损转成 CMYK/灰度 JPG。
+// 只做类型别名, 避免 System.Drawing 与 System.Windows.Media 的同名类型冲突。
+using WicBitmapFrame = System.Windows.Media.Imaging.BitmapFrame;
+using WicBitmapMetadata = System.Windows.Media.Imaging.BitmapMetadata;
+using WicBitmapCreateOptions = System.Windows.Media.Imaging.BitmapCreateOptions;
+using WicBitmapCacheOption = System.Windows.Media.Imaging.BitmapCacheOption;
+using WicTiffBitmapDecoder = System.Windows.Media.Imaging.TiffBitmapDecoder;
+using WicJpegBitmapEncoder = System.Windows.Media.Imaging.JpegBitmapEncoder;
 using Microsoft.Web.WebView2.Core;
 using Microsoft.Web.WebView2.WinForms;
 
@@ -33,7 +41,7 @@ namespace YunLi.Core
 {
     internal static class Program
     {
-        public const string Version = "0.4.5";
+        public const string Version = "0.4.6";
 
         internal static string AipPath;
         internal static string HostPath;
@@ -913,6 +921,80 @@ namespace YunLi.Core
                         });
                         return;
                     }
+                    if (toolAction == "export")
+                    {
+                        // JPG 需要两步: 先用 Illustrator 导出精确 PPI 的 TIFF, 再由 WIC 转成 CMYK/灰度 JPG,
+                        // 因为 ExportOptionsJPEG 既不能指定色彩模式, 缩放上限也只有 776.19%。
+                        string jpgDir = null;
+                        Dictionary<string, object> request = toolInner;
+                        object layerExportObj;
+                        Dictionary<string, object> layerExport = toolInner.TryGetValue("layerExport", out layerExportObj) && layerExportObj is Dictionary<string, object>
+                            ? (Dictionary<string, object>)layerExportObj : null;
+                        if (layerExport != null && Json.String(layerExport, "format") == "jpg" && Json.Array(layerExport, "layers").Length > 0)
+                        {
+                            jpgDir = Path.Combine(Path.GetTempPath(), "yunli-jpg-" + Guid.NewGuid().ToString("N"));
+                            Directory.CreateDirectory(jpgDir);
+                            request = new Dictionary<string, object>(toolInner);
+                            request["jpgTempDir"] = jpgDir;
+                        }
+                        string tempDir = jpgDir;
+                        Task<object> exportTask = Bridge().ExecuteTool("export", request)
+                            .ContinueWith(delegate(Task<object> task)
+                            {
+                                if (task.IsFaulted) throw task.Exception.GetBaseException();
+                                object data = task.Result;
+                                Dictionary<string, object> dict = data as Dictionary<string, object>;
+                                if (dict == null || !dict.ContainsKey("jpgJobs") || dict["jpgJobs"] == null)
+                                    return data;
+                                object[] jobs = Json.Array(dict, "jpgJobs");
+                                if (jobs.Length == 0) return data;
+                                for (int n = 0; n < jobs.Length; n++)
+                                {
+                                    Dictionary<string, object> job = jobs[n] as Dictionary<string, object>;
+                                    if (job == null) continue;
+                                    string tempTif = Json.String(job, "tempTif");
+                                    string target = Json.String(job, "targetJpg");
+                                    if (string.IsNullOrEmpty(tempTif) || string.IsNullOrEmpty(target)) continue;
+                                    int ppi = 360;
+                                    object ppiObj;
+                                    if (job.TryGetValue("ppi", out ppiObj) && ppiObj != null)
+                                    {
+                                        try { ppi = Convert.ToInt32(ppiObj, CultureInfo.InvariantCulture); } catch (Exception) { ppi = 360; }
+                                    }
+                                    ConvertTiffToJpeg(tempTif, target, ppi);
+                                    Program.Log("jpg-ok " + Path.GetFileName(target));
+                                }
+                                return (object)new Dictionary<string, object> {
+                                    { "done", true }, { "count", dict.ContainsKey("count") ? dict["count"] : jobs.Length }
+                                };
+                            });
+                        if (tempDir != null)
+                        {
+                            string cleanupDir = tempDir;
+                            exportTask = exportTask.ContinueWith(delegate(Task<object> task)
+                            {
+                                try { if (Directory.Exists(cleanupDir)) Directory.Delete(cleanupDir, true); }
+                                catch (Exception ex) { Program.Log("jpg-cleanup " + ex.Message); }
+                                if (task.IsFaulted) throw task.Exception.GetBaseException();
+                                return task.Result;
+                            });
+                        }
+                        exportTask.ContinueWith(delegate(Task<object> task)
+                        {
+                            if (task.IsFaulted)
+                            {
+                                string err = task.Exception.GetBaseException().Message;
+                                Program.Log("tool-error export " + err);
+                                Deliver(new Dictionary<string, object> { { "id", id }, { "ok", false }, { "error", err } });
+                            }
+                            else
+                            {
+                                Program.Log("tool-ok export");
+                                Deliver(new Dictionary<string, object> { { "id", id }, { "ok", true }, { "data", task.Result } });
+                            }
+                        });
+                        return;
+                    }
                     Task<object> toolTask = toolAction == "preview" ? CreateToolPreview(toolInner) : Bridge().ExecuteTool(toolAction, toolInner);
                     toolTask.ContinueWith(delegate(Task<object> task)
                     {
@@ -1069,6 +1151,35 @@ namespace YunLi.Core
             {
                 try { File.Delete(file); Directory.Delete(dir); }
                 catch (Exception ex) { Program.Log("preview-cleanup " + ex.Message); }
+            }
+        }
+
+        // Illustrator 自身无法按色彩模式导出 JPG(且缩放上限 776.19%),
+        // 这里用系统自带 WIC 把 Illustrator 产出的 CMYK/灰度 TIFF 转成保留精确 DPI 的 JPG。
+        private static void ConvertTiffToJpeg(string tempTif, string targetJpg, int ppi)
+        {
+            if (ppi <= 0) ppi = 360;
+            WicTiffBitmapDecoder decoder;
+            using (FileStream input = new FileStream(tempTif, FileMode.Open, FileAccess.Read, FileShare.Read))
+            {
+                decoder = new WicTiffBitmapDecoder(input, WicBitmapCreateOptions.PreservePixelFormat, WicBitmapCacheOption.OnLoad);
+            }
+            if (decoder.Frames.Count == 0) throw new Exception("JPG 转码失败：临时 TIFF 没有图像帧。");
+            WicBitmapFrame frame = decoder.Frames[0];
+            WicBitmapMetadata metadata = new WicBitmapMetadata("jpg");
+            // EXIF: 296 = ResolutionUnit(2 = 英寸), 282/283 = X/Y 分辨率
+            metadata.SetQuery("/app1/ifd/{ushort=296}", (ushort)2);
+            ulong packedPpi = ((ulong)1 << 32) | (ulong)(uint)ppi;
+            metadata.SetQuery("/app1/ifd/{ushort=282}", packedPpi);
+            metadata.SetQuery("/app1/ifd/{ushort=283}", packedPpi);
+            string targetFolder = Path.GetDirectoryName(targetJpg);
+            if (!string.IsNullOrEmpty(targetFolder) && !Directory.Exists(targetFolder)) Directory.CreateDirectory(targetFolder);
+            WicJpegBitmapEncoder encoder = new WicJpegBitmapEncoder();
+            encoder.QualityLevel = 98;
+            encoder.Frames.Add(WicBitmapFrame.Create(frame, null, metadata, frame.ColorContexts));
+            using (FileStream output = new FileStream(targetJpg, FileMode.Create, FileAccess.Write))
+            {
+                encoder.Save(output);
             }
         }
 

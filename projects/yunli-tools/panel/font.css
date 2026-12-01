@@ -1,9 +1,8 @@
 /* 字体视图只补充局部布局，所有基础控件、主题和字号均来自公共样式。 */
 .font-page .page-scroll > :not(.page-heading) { max-width:840px; margin-left:auto; margin-right:auto; }
 .font-page #font-retry { display:block; text-align:left; }
-.font-page .modes { display:grid; grid-template-columns:repeat(3,minmax(0,1fr)); gap:4px; margin-bottom:var(--section-gap); padding:4px; }
-.font-page .modes .secondary { min-width:0; padding:5px 2px; border-color:transparent; background:transparent; }
-.font-page .modes [aria-selected="true"] { color:var(--ink); background:var(--selected-bg); font-weight:var(--weight-strong); }
+.font-page .modes { margin-bottom:var(--section-gap); }
+.font-page .modes .secondary { padding:5px 2px; }
 .font-page .activity { margin-bottom:var(--section-gap); }
 .font-page .intro { margin:0 0 var(--section-gap); }
 .font-page .scope { display:grid; grid-template-columns:max-content minmax(0,1fr); align-items:center; gap:var(--item-gap); margin-bottom:var(--row-gap); }

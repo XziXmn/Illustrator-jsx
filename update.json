@@ -1,14 +1,14 @@
 {
-    "version":  "0.4.5",
-    "tag":  "yunli-v0.4.5",
+    "version":  "0.4.6",
+    "tag":  "yunli-v0.4.6",
     "asset":  "YunLiTools.aip",
-    "sha256":  "1a6d1036bb4ca57081672bb456227cb14e836ae1332932b202ee1e587f202ab3",
+    "sha256":  "a742ecf24487d56b5fef93171555f18399085302f486f7b69ad22e8ad33eafa5",
     "shellVersion":  2,
     "hot":  {
-                "asset":  "YunLiHot-0.4.5.zip",
-                "sha256":  "06d1a9dcbe37b41237fd0c351e0341f74b8a66454113904dc667abf6bd0dcfa7",
+                "asset":  "YunLiHot-0.4.6.zip",
+                "sha256":  "adb18c39b24db51e725ee873e87db1c1851b48ce138de01737dea9aa696c196d",
                 "minShell":  2
             },
-    "notes":  "批量蒙版新增下方对象按刀线几何中心居中对齐功能。",
-    "published":  "2026-11-30"
+    "notes":  "文件导出重构为画板/图层双页签，支持按图层导出 TIFF/PSD/JPG、常驻图层图钉与行内四色/灰度一键翻转。图片分切改为在原图层上执行，跨图层以刀线所在图层为主，并默认勾选删除原图。",
+    "published":  "2026-12-01"
 }
