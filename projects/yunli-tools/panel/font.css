@@ -2,7 +2,7 @@
 .font-page .page-scroll > :not(.page-heading) { max-width:840px; margin-left:auto; margin-right:auto; }
 .font-page #font-retry { display:block; text-align:left; }
 .font-page .modes { margin-bottom:var(--section-gap); }
-.font-page .modes .secondary { padding:5px 2px; }
+.font-page .modes .secondary { padding:0 2px; }
 .font-page .activity { margin-bottom:var(--section-gap); }
 .font-page .intro { margin:0 0 var(--section-gap); }
 .font-page .scope { display:grid; grid-template-columns:max-content minmax(0,1fr); align-items:center; gap:var(--item-gap); margin-bottom:var(--row-gap); }
@@ -25,7 +25,7 @@
 .font-page .row-head input[type="checkbox"] { accent-color:var(--brand); }
 .font-page .row-meta { display:flex; flex-wrap:wrap; align-items:center; justify-content:space-between; gap:var(--control-gap); margin-top:var(--item-gap); }
 .font-page .cands { display:flex; flex-wrap:wrap; gap:var(--control-gap); margin-top:var(--item-gap); }
-.font-page .cand,.font-page .confirm { min-height:28px; padding:3px 8px; }
+.font-page .cand,.font-page .confirm { min-height:var(--control-height); padding:2px 8px; }
 .font-page .cand.on { border-color:var(--brand); color:var(--link); background:var(--wash); }
 .font-page .cand.far { color:var(--muted); }
 .font-page .manual-font,.font-page .row-details select { margin-top:var(--item-gap); }

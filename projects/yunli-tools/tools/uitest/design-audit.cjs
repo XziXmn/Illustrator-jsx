@@ -7,7 +7,7 @@ const root = path.resolve(__dirname, "../../dist/payload/assets/web");
 const shots = path.join(__dirname, "shots");
 const mock = fs.readFileSync(path.join(__dirname, "ui-preview.js"), "utf8");
 const sizes = [[272,400],[348,648],[360,560],[460,640],[500,700],[640,400],[640,520],[1280,800]];
-const surfaces = ["home","marks","export","export-layers","split","batchmask","spotselect","pdf","restore","overlay","merge"];
+const surfaces = ["home","marks","export","export-layers","impose","impose-object","split","batchmask","batchmask-artboard","batchmask-object","spotselect","pdf","restore","overlay","merge"];
 const mime = { ".html":"text/html", ".css":"text/css", ".js":"text/javascript", ".png":"image/png", ".wasm":"application/wasm" };
 async function measure(page) {
   return page.evaluate(() => {
@@ -17,8 +17,11 @@ async function measure(page) {
     const markPanes = [...document.querySelectorAll(".mark-pane")].map(e => e.getBoundingClientRect());
     const boardWorkspace = [document.getElementById("ex-board-params"), document.getElementById("ex-boards-section")].filter(Boolean).map(e => e.getBoundingClientRect());
     const layerWorkspace = [document.getElementById("ex-layer-params"), document.getElementById("ex-layers-section")].filter(Boolean).map(e => e.getBoundingClientRect());
-    const boardsVisible = document.getElementById("ex-panel-boards") && !document.getElementById("ex-panel-boards").hidden;
-    const layersVisible = document.getElementById("ex-panel-layers") && !document.getElementById("ex-panel-layers").hidden;
+    const boardsVisible = main.id === "view-export" && !document.getElementById("ex-panel-boards").hidden;
+    const layersVisible = main.id === "view-export" && !document.getElementById("ex-panel-layers").hidden;
+    const boardPpi = document.getElementById("ex-board-ppi").getBoundingClientRect();
+    const layerLabels = [...document.querySelectorAll("#ex-layer-params .param-label")].map(e => e.getBoundingClientRect());
+    const [format, layerPpi, scope] = ["ex-layer-format", "ex-layer-ppi", "ex-layer-scope"].map(id => document.getElementById(id).getBoundingClientRect());
     const numericWidths = [...main.querySelectorAll("input[inputmode]")].filter(e => e.getClientRects().length).map(e => e.getBoundingClientRect().width);
     const region = main.id === "view-home" ? main.querySelector("#home-groups") : main.id === "view-fonts" ? main.querySelector(".modes") : main.querySelector(".sheet");
     const regionRect = region.getBoundingClientRect();
@@ -35,11 +38,19 @@ async function measure(page) {
       heading: main.querySelector(".page-heading h1")?.firstChild.textContent,
       active: document.querySelector("#home-groups [aria-current]")?.getAttribute("data-feature"),
       overflow: [main,...main.querySelectorAll(".page-scroll,.zone,.modes,.board-list,.layer-list")].filter(e => e.getClientRects().length && e.scrollWidth > e.clientWidth + 1).map(e => e.id || e.className),
-      badFields: fields.filter(e => { const r = e.getBoundingClientRect(); return r.left < 0 || r.right > innerWidth + 1 || r.height < 25; }).map(e => e.id),
+      badFields: fields.filter(e => { const r = e.getBoundingClientRect(); return r.left < 0 || r.right > innerWidth + 1 || r.height < 23; }).map(e => e.id),
       footerVisible: !footer || footer.getBoundingClientRect().bottom <= innerHeight + 1,
+      primaryActions: [...main.querySelectorAll(".page-foot .primary")].filter(e => e.getClientRects().length).map(e => e.getBoundingClientRect().height),
       markSideBySide: main.id !== "view-marks" || (Math.abs(markPanes[0].top - markPanes[1].top) < 1 && markPanes[1].left >= markPanes[0].right),
       exportLayout: main.id !== "view-export" || !boardsVisible || (innerWidth < 600 ? boardWorkspace[1].top >= boardWorkspace[0].bottom : Math.abs(boardWorkspace[0].top - boardWorkspace[1].top) < 1 && boardWorkspace[1].left >= boardWorkspace[0].right),
       exportLayersLayout: main.id !== "view-export" || !layersVisible || (innerWidth < 600 ? layerWorkspace[1].top >= layerWorkspace[0].bottom : Math.abs(layerWorkspace[0].top - layerWorkspace[1].top) < 1 && layerWorkspace[1].left >= layerWorkspace[0].right),
+      boardParamsCompact: !boardsVisible || (boardWorkspace[0].height <= 46 && boardPpi.width === 60),
+      layerParamsAligned: !layersVisible || (layerLabels.length === 3 &&
+        layerLabels.every(label => Math.abs(label.left - layerLabels[0].left) <= 1) &&
+        [layerPpi, scope].every(control => Math.abs(control.right - format.right) <= 1) &&
+        Math.abs(format.width - scope.width) <= 1 && layerPpi.width === 60),
+      formatHeight: layersVisible ? format.height : null,
+      modesHeights: [...main.querySelectorAll(".modes")].filter(e => e.getClientRects().length).map(e => Math.round(e.getBoundingClientRect().height)),
       numericWidths,
       markPositionWidth: main.id === "view-marks" ? document.getElementById("mk-side").getBoundingClientRect().width : null,
       repeatedUnits: main.id === "view-marks" && [...main.querySelectorAll(".input-unit > span")].some(e => e.textContent === "mm"),
@@ -72,7 +83,9 @@ async function routeAssets(page) {
       await page.addInitScript(mock);
       await page.addInitScript(value => localStorage.setItem("yunli-theme",value),theme);
       const font = ["restore","overlay","merge"].includes(surface);
-      await page.goto("http://local.test/index.html#" + (font ? "fonts" : (surface === "export-layers" ? "export" : surface)));
+      const maskMode = surface.startsWith("batchmask-") ? surface.slice("batchmask-".length) : null;
+      const route = font ? "fonts" : maskMode ? "batchmask" : surface === "export-layers" ? "export" : surface === "impose-object" ? "impose" : surface;
+      await page.goto("http://local.test/index.html#" + route);
       if (font) {
         await page.locator("#restore-capture").waitFor({state:"visible"});
         await page.waitForFunction(() => !document.getElementById("restore-capture").disabled);
@@ -88,9 +101,21 @@ async function routeAssets(page) {
         await page.locator("#ex-panel-layers").waitFor({state:"visible"});
       } else if (surface === "pdf") {
         await page.locator("#pdf-run").waitFor({state:"visible"});
+      } else if (route === "impose") {
+        await page.waitForFunction(() => !document.getElementById("im-run").disabled);
+        if (surface === "impose-object") {
+          await page.locator("#im-tab-object").click();
+          await page.getByRole("button", {name:"设为刀线格位"}).click();
+          await page.getByRole("button", {name:"设为拼版对象"}).click();
+          await page.waitForFunction(() => !document.getElementById("im-run").disabled);
+        }
       } else if (surface === "split") {
         await page.waitForFunction(() => !document.getElementById("split-run").disabled);
-      } else if (surface === "batchmask") {
+      } else if (route === "batchmask") {
+        if (maskMode) {
+          await page.locator("#bm-tab-" + maskMode).click();
+          await page.locator("#bm-panel-" + maskMode).waitFor({state:"visible"});
+        }
         await page.waitForFunction(() => !document.getElementById("bm-run").disabled);
       } else if (surface === "spotselect") {
         await page.waitForFunction(() => !document.getElementById("ss-run").disabled);
@@ -99,18 +124,40 @@ async function routeAssets(page) {
       const label = surface + " " + width + "x" + height + " " + theme;
       assert.equal(result.width,result.viewport,label + " 主区域宽度");
       assert.equal(result.homeItems,result.expectedItems,label + " 首页入口完整性");
-      assert.equal(result.active,surface === "home" ? undefined : (font ? "fonts" : (surface === "export-layers" ? "export" : surface)),label + " 当前导航");
-      assert.equal(result.heading,font ? "字体与文字" : {home:"工作台",marks:"印刷标记",export:"文件导出","export-layers":"文件导出",split:"图片分切",batchmask:"批量蒙版",spotselect:"专色选择",pdf:"PDF 转曲"}[surface],label + " 页面标题");
+      assert.equal(result.active,surface === "home" ? undefined : route,label + " 当前导航");
+      assert.equal(result.heading,font ? "字体与文字" : {home:"工作台",marks:"印刷标记",export:"文件导出","export-layers":"文件导出",split:"图片分切",batchmask:"批量蒙版",impose:"自动拼版",spotselect:"专色选择",pdf:"PDF 转曲"}[route],label + " 页面标题");
       assert.deepEqual(result.overflow,[],label + " 横向溢出");
       assert.deepEqual(result.badFields,[],label + " 控件裁剪或高度异常");
       assert.ok(result.footerVisible,label + " 操作栏可见");
+      assert.ok(result.primaryActions.every(height => height <= 32),label + " 页脚按钮文字应保持单行");
       assert.ok(result.markSideBySide,label + " 标记必须保留左右分区");
       assert.ok(result.exportLayout,label + " 导出窄窗上下、宽窗左右");
       assert.ok(result.exportLayersLayout,label + " 按图层导出窄窗上下、宽窗左右");
+      assert.ok(result.boardParamsCompact,label + " 画板参数应为单行，PPI 宽 60px");
+      assert.ok(result.layerParamsAligned,label + " 图层标签左对齐、控件右对齐，格式和范围同宽");
+      assert.ok(result.modesHeights.every(h => h === 28),label + " 模式分段页签高度应为 28px");
+      if (surface === "export-layers") assert.equal(result.formatHeight,24,label + " 格式分段控件高度应为 24px");
+      if (route === "impose") {
+        const panel = page.locator("#view-impose");
+        assert.deepEqual(result.modesHeights,[28],label + " 拼版页签尺寸");
+        assert.deepEqual(await panel.locator(".segmented").evaluate(el => [el.offsetWidth, el.offsetHeight]),[136,24],label + " 排布方式控件尺寸");
+        const selects = panel.locator("select:visible");
+        assert.equal(await selects.count(),surface === "impose-object" ? 4 : 6,label + " 可见选择器数量");
+        assert.ok(await selects.evaluateAll(els => els.every(el => el.offsetWidth === 136 && el.offsetHeight === 24)),label + " 拼版选择器尺寸");
+        if (surface === "impose-object") {
+          assert.ok(await panel.locator(".impose-pick-btn").evaluateAll(els => els.length === 2 && els.every(el =>
+            el.offsetWidth === 136 && el.offsetHeight === 24 && el.scrollWidth <= el.clientWidth)),label + " 设为来源按钮尺寸");
+        }
+      }
+      if (maskMode) {
+        const panel = page.locator("#bm-panel-" + maskMode);
+        assert.deepEqual(await panel.locator(".segmented").evaluate(el => [el.offsetWidth, el.offsetHeight]),[136,24],label + " 形状分段控件尺寸");
+        assert.ok(await panel.locator("select").evaluateAll(els => els.every(el => el.offsetWidth === 136)),label + " 选择器宽度");
+      }
       assert.ok(result.numericWidths.every(w => w >= 47 && w <= 53),label + " 数值框宽度应固定在 48–52px");
       if (surface === "marks") assert.ok(Math.abs(result.markPositionWidth - result.numericWidths[0]) < 1,label + " 位置选择器与数值框等宽");
       assert.equal(result.repeatedUnits,false,label + " 不重复标注 mm");
-      assert.ok(result.toolHeights.every(h => h === 28),label + " 表单控件高度应统一为 28px");
+      assert.ok(result.toolHeights.every(h => h === 24),label + " 表单控件高度应统一为 24px");
       assert.ok(result.balanced,label + " 左右留白应对称");
       assert.ok(result.alignedActions,label + " 内容与操作栏边线应对齐");
       assert.ok(result.bodyTypography && result.headingTypography,label + " 同级文字应共用字号、行高和字重");
@@ -192,7 +239,292 @@ async function routeAssets(page) {
     await bm.waitForFunction(() => document.getElementById("bm-status").textContent.includes("已居中 12 组"));
     const bmReq = JSON.parse(await bm.evaluate(() => document.documentElement.getAttribute("data-ui-batchmask")));
     assert.equal(bmReq.centerAlign, true);
+    const bmRun = bm.locator("#bm-run");
+    const boardTab = bm.locator("#bm-tab-artboard");
+    const objectTab = bm.locator("#bm-tab-object");
+    const boardScope = bm.locator("#bm-ab-scope");
+    const target = bm.locator("#bm-ab-target");
+    const keepLayers = bm.locator("#bm-ab-keep-layer");
+    const boardMargin = bm.locator("#bm-ab-margin");
+    const objectMargin = bm.locator("#bm-obj-margin");
+    const boardWidth = bm.locator("#bm-ab-w");
+    const boardHeight = bm.locator("#bm-ab-h");
+    const boardDiameter = bm.locator("#bm-ab-d");
+    const objectWidth = bm.locator("#bm-obj-w");
+    const objectHeight = bm.locator("#bm-obj-h");
+    const expectSize = (id, value) => bm.waitForFunction(([id, value]) =>
+      document.getElementById(id).value === value, [id, value]);
+    const root = bm.locator("html");
+    const refresh = bm.locator("#bm-refresh");
+    const setMaskState = value => root.evaluate((el, state) => el.setAttribute("data-ui-bm-auto-state", state), value);
+    await bm.locator("#bm-tab-diecut").press("ArrowRight");
+    assert.equal(await boardTab.getAttribute("aria-selected"), "true");
+    assert.ok(await boardTab.evaluate(el => document.activeElement === el));
+    const boardShape = bm.locator("#bm-ab-shape");
+    assert.equal(await boardShape.getAttribute("data-value"), "rect");
+    assert.equal(await boardScope.inputValue(), "all");
+    assert.equal(await target.inputValue(), "all");
+    assert.equal(await boardMargin.inputValue(), "0");
+    assert.ok(await keepLayers.isChecked());
+    await expectSize("bm-ab-w", "210");
+    assert.equal(await boardHeight.inputValue(), "297");
+    await boardShape.getByRole("radio", {name:"矩形"}).press("ArrowRight");
+    assert.equal(await boardShape.getByRole("radio", {name:"正圆"}).getAttribute("aria-checked"), "true");
+    assert.ok(await boardDiameter.isVisible());
+    assert.ok(await bm.locator("#bm-ab-size-rect").isHidden());
+    await expectSize("bm-ab-d", "210");
+    await boardScope.selectOption("active");
+    await bm.getByText(/当前画板「/).waitFor();
+    await expectSize("bm-ab-d", "210");
+    await boardScope.selectOption("all");
+    await boardMargin.fill("3");
+    await expectSize("bm-ab-d", "216");
+    await target.selectOption("selected");
+    assert.ok(await keepLayers.isDisabled());
+    await target.selectOption("all");
+    assert.ok(await keepLayers.isEnabled() && await keepLayers.isChecked());
+    await bm.setViewportSize({width:272,height:400});
+    assert.equal(await boardMargin.inputValue(), "3");
+    await bmRun.click();
+    await bm.getByText(/已完成：建立 6 个正圆剪切蒙版/).waitFor();
+    assert.deepEqual(JSON.parse(await root.getAttribute("data-ui-batchmask-auto")), {
+      mode:"artboard", shape:"circle", artboardScope:"all", targetScope:"all", keepLayers:true, marginMm:3
+    });
+    await boardShape.getByRole("radio", {name:"矩形"}).click();
+    await expectSize("bm-ab-w", "216");
+    await boardWidth.fill("180");
+    assert.equal(await boardMargin.inputValue(), "0");
+    assert.equal(await boardHeight.inputValue(), "303");
+    await bmRun.click();
+    await bm.getByText(/已完成：建立 6 个矩形剪切蒙版/).waitFor();
+    assert.deepEqual(JSON.parse(await root.getAttribute("data-ui-batchmask-auto")), {
+      mode:"artboard", shape:"rect", artboardScope:"all", targetScope:"all", keepLayers:true,
+      marginMm:0, widthMm:180, heightMm:303
+    });
+    await boardTab.press("End");
+    assert.equal(await objectTab.getAttribute("aria-selected"), "true");
+    const objectShape = bm.locator("#bm-obj-shape");
+    const objectGroup = bm.locator("#bm-obj-group");
+    assert.equal(await objectShape.getAttribute("data-value"), "rect");
+    assert.equal(await objectGroup.inputValue(), "each");
+    await expectSize("bm-obj-w", "88");
+    assert.equal(await objectHeight.inputValue(), "63");
+    await objectShape.getByRole("radio", {name:"椭圆"}).click();
+    await objectGroup.selectOption("combined");
+    await expectSize("bm-obj-w", "180");
+    assert.equal(await objectHeight.inputValue(), "120");
+    await objectMargin.fill("-1");
+    await bmRun.click();
+    await bm.getByText(/已完成：建立 1 个椭圆剪切蒙版/).waitFor();
+    assert.deepEqual(JSON.parse(await root.getAttribute("data-ui-batchmask-auto")), {
+      mode:"object", shape:"ellipse", groupMode:"combined", marginMm:-1
+    });
+    await objectMargin.fill("0");
+    await objectHeight.fill("100");
+    await bmRun.click();
+    await bm.getByText(/已完成：建立 1 个椭圆剪切蒙版/).waitFor();
+    assert.deepEqual(JSON.parse(await root.getAttribute("data-ui-batchmask-auto")), {
+      mode:"object", shape:"ellipse", groupMode:"combined", marginMm:0, heightMm:100
+    });
+    await bm.setViewportSize({width:348,height:648});
+    await boardTab.click();
+    assert.equal(await boardShape.getAttribute("data-value"), "rect");
+    assert.equal(await boardScope.inputValue(), "all");
+    assert.equal(await boardWidth.inputValue(), "180");
+    assert.equal(await boardHeight.inputValue(), "303");
+    await bm.setViewportSize({width:272,height:400});
+    await boardTab.press("Home");
+    assert.ok(await bm.locator("#bm-center").isChecked());
+    await objectTab.click();
+    assert.equal(await objectHeight.inputValue(), "100");
+    await refresh.click();
+    await expectSize("bm-obj-h", "120");
+    await setMaskState("mixed");
+    await objectGroup.selectOption("each");
+    await bm.waitForFunction(() => document.getElementById("bm-obj-w").placeholder === "多值");
+    assert.equal(await objectWidth.inputValue(), "");
+    assert.equal(await objectHeight.inputValue(), "");
+    assert.equal(await objectHeight.getAttribute("placeholder"), "多值");
+    await objectWidth.fill("60");
+    await bmRun.click();
+    await bm.getByText(/已完成：建立 5 个椭圆剪切蒙版/).waitFor();
+    assert.deepEqual(JSON.parse(await root.getAttribute("data-ui-batchmask-auto")), {
+      mode:"object", shape:"ellipse", groupMode:"each", marginMm:0, widthMm:60
+    });
+    for (const invalidSize of ["0", "60000"]) {
+      await objectWidth.fill(invalidSize);
+      await bm.getByText("蒙版尺寸必须在 0.1 到 50000 mm 之间。", {exact:true}).waitFor();
+      assert.ok(await bmRun.isDisabled());
+      if (invalidSize === "0") await objectWidth.fill("60");
+    }
+    await setMaskState("");
+    await refresh.click();
+    await expectSize("bm-obj-w", "88");
+    await objectMargin.fill("600");
+    await bm.getByText("边距必须在 -500 到 500 mm 之间。", {exact:true}).waitFor();
+    assert.ok(await bmRun.isDisabled());
+    await objectMargin.fill("-120");
+    await bm.getByText("没有可用的蒙版范围，请检查边距和对象尺寸。", {exact:true}).waitFor();
+    assert.ok(await bmRun.isDisabled());
+    await objectMargin.fill("0");
+    await setMaskState("unselected");
+    await refresh.click();
+    await bm.getByText("请先选中要蒙版的对象。", {exact:true}).waitFor();
+    assert.ok(await bmRun.isDisabled());
+    await setMaskState("empty");
+    await boardTab.click();
+    await bm.getByText("画板范围内没有可蒙版的对象。", {exact:true}).waitFor();
+    assert.ok(await bmRun.isDisabled());
+    await bm.screenshot({path:path.join(shots,"redesign-batchmask-artboard-272-empty.png")});
+    await setMaskState("error");
+    await refresh.click();
+    await bm.getByText("模拟读取蒙版范围失败，请刷新后重试。", {exact:true}).waitFor();
+    assert.ok(await bmRun.isDisabled());
+    await bm.screenshot({path:path.join(shots,"redesign-batchmask-artboard-272-error.png")});
     await bm.close();
+    const impose = await browser.newPage({viewport:{width:272,height:400}});
+    await routeAssets(impose);
+    await impose.addInitScript(mock);
+    await impose.goto("http://local.test/index.html#impose");
+    const imRun = impose.locator("#im-run");
+    const imDie = impose.locator("#im-die-layer");
+    const imItem = impose.locator("#im-item-layer");
+    const imRefresh = impose.getByRole("button", {name:"刷新拼版来源"});
+    const imRoot = impose.locator("html");
+    const imLayerTab = impose.getByRole("tab", {name:"按图层"});
+    const imObjectTab = impose.getByRole("tab", {name:"按对象"});
+    const imPickDie = impose.locator("#im-pick-dies");
+    const imPickItem = impose.locator("#im-pick-items");
+    const imClear = impose.locator("#im-clear-object");
+    const imObjMeta = impose.locator("#im-obj-meta");
+    const emptyObjectStatus = "请先在画布中分别选中刀线和图稿，点击下方按钮设置。";
+    const ready = () => impose.waitForFunction(() => !document.getElementById("im-run").disabled);
+    const setImposeState = state => imRoot.evaluate((el, value) => el.setAttribute("data-ui-impose-state", value), state);
+    const expectImposeStatus = message => impose.getByText(message, {exact:true}).waitFor();
+    const move = impose.getByRole("radio", {name:"移动"});
+    const copy = impose.getByRole("radio", {name:"复制"});
+    await ready();
+    assert.equal(await imDie.inputValue(), "doc1:die");
+    assert.equal(await imItem.inputValue(), "doc1:cards");
+    assert.equal(await imDie.locator("option:checked").textContent(), "刀线（锁定）");
+    assert.equal(await imItem.locator("option:checked").textContent(), "印刷（四色）");
+    assert.equal(await impose.locator("#im-meta").textContent(), "刀线 20 格（约 4 行 × 5 列） · 对象 16 个");
+    assert.equal(await move.getAttribute("aria-checked"), "true");
+    await imRun.click();
+    await impose.getByText(/已拼 16 格.*移动 16 个.*留空 4 格/).waitFor();
+    assert.deepEqual(JSON.parse(await imRoot.getAttribute("data-ui-impose")), {
+      dieLayerId:"doc1:die", itemLayerId:"doc1:cards", sourceMode:"layer", placement:"move", order:"h-lr-tb",
+      fillMode:"once", itemOrder:"pos_h", rotation:"0"
+    });
+    await setImposeState("reordered");
+    await imRefresh.click();
+    await ready();
+    assert.equal(await imDie.locator("option").first().getAttribute("value"), "doc1:marks");
+    assert.equal(await imDie.inputValue(), "doc1:die");
+    assert.equal(await imItem.inputValue(), "doc1:cards");
+    for (const [select, layer, status] of [
+      [imItem, "doc1:die", "刀线和拼版对象请选择不同的图层。"],
+      [imItem, "doc1:locked", "对象图层已锁定，请换一层或解锁该图层。"],
+      [imItem, "doc1:empty", "对象图层没有可用的拼版对象。"],
+      [imDie, "doc1:hidden", "刀线图层已隐藏，请换一层或显示该图层。"]
+    ]) {
+      await select.selectOption(layer);
+      await expectImposeStatus(status);
+      assert.ok(await imRun.isDisabled());
+    }
+    assert.match(await imDie.getAttribute("title"), /长名称隐藏工艺图层/);
+    await imDie.selectOption("doc1:die");
+    await imItem.selectOption("doc1:cards");
+    await ready();
+    await copy.click();
+    assert.equal(await copy.getAttribute("aria-checked"), "true");
+    await copy.press("ArrowLeft");
+    assert.equal(await move.getAttribute("aria-checked"), "true");
+    await move.press("ArrowRight");
+    assert.equal(await copy.getAttribute("aria-checked"), "true");
+    assert.equal(await copy.evaluate(el => document.activeElement === el), true);
+    await impose.locator("#im-order").selectOption("v-snake-tb");
+    await impose.locator("#im-fill").selectOption("cycle");
+    await impose.locator("#im-item-order").selectOption("pos_v");
+    await impose.locator("#im-rotate").selectOption("90");
+    await impose.setViewportSize({width:640,height:400});
+    await impose.setViewportSize({width:272,height:400});
+    await imRun.click();
+    await impose.getByText(/已拼 20 格.*复制 20 个/).waitFor();
+    assert.deepEqual(JSON.parse(await impose.locator("html").getAttribute("data-ui-impose")), {
+      dieLayerId:"doc1:die", itemLayerId:"doc1:cards", sourceMode:"layer", placement:"copy", order:"v-snake-tb",
+      fillMode:"cycle", itemOrder:"pos_v", rotation:"90"
+    });
+    await imLayerTab.focus();
+    await imLayerTab.press("ArrowRight");
+    await expectImposeStatus(emptyObjectStatus);
+    await impose.waitForFunction(() => document.activeElement.id === "im-tab-object");
+    assert.equal(await imObjectTab.getAttribute("aria-selected"), "true");
+    assert.ok(await imDie.isHidden() && await imItem.isHidden());
+    assert.ok(await imRun.isDisabled() && await imClear.isHidden());
+    assert.equal(await impose.locator("#im-status").getAttribute("class"), "status");
+    await imPickDie.click();
+    await expectImposeStatus("已设刀线 20 格，请选中图稿并点击「设为拼版对象」。");
+    assert.equal(await imObjMeta.textContent(), "刀线 20 格（约 4 行 × 5 列） · 对象 0 个");
+    assert.ok(await imRun.isDisabled());
+    await imPickItem.click();
+    await expectImposeStatus("已设为拼版对象（3 个），可以开始拼版。");
+    assert.ok(await imClear.isVisible());
+    assert.equal(await imObjMeta.textContent(), "刀线 20 格（约 4 行 × 5 列） · 对象 3 个");
+    await impose.screenshot({path:path.join(shots,"redesign-impose-272-object.png")});
+    await imRun.click();
+    await impose.getByText(/已拼 20 格.*复制 20 个/).waitFor();
+    assert.deepEqual(JSON.parse(await imRoot.getAttribute("data-ui-impose")), {
+      sourceMode:"object", placement:"copy", order:"v-snake-tb", fillMode:"cycle", itemOrder:"pos_v", rotation:"90"
+    });
+    await imLayerTab.click();
+    await ready();
+    assert.equal(await imItem.inputValue(), "doc1:cards");
+    assert.ok(await imPickItem.isHidden() && await imClear.isHidden());
+    await imObjectTab.click();
+    await ready();
+    assert.equal(await imObjMeta.textContent(), "刀线 20 格（约 4 行 × 5 列） · 对象 3 个");
+    await setImposeState("pick-empty");
+    await imPickDie.click();
+    await expectImposeStatus("请先在画布中选中闭合刀线或格位对象。");
+    await imPickItem.click();
+    await expectImposeStatus("请先在画布中选中要拼版的可见、未锁定对象。");
+    assert.equal(await imObjMeta.textContent(), "刀线 20 格（约 4 行 × 5 列） · 对象 3 个");
+    assert.ok(await imRun.isEnabled());
+    await imClear.click();
+    await expectImposeStatus(emptyObjectStatus);
+    assert.equal(await imObjMeta.textContent(), "刀线 0 格 · 对象 0 个");
+    assert.ok(await imRun.isDisabled() && await imClear.isHidden());
+    await imLayerTab.click();
+    await ready();
+    await setImposeState("missing");
+    await imRoot.evaluate(el => el.removeAttribute("data-ui-impose"));
+    await imRun.click();
+    await expectImposeStatus("所选图层已变更或文档已切换，请重新核对图层后再拼版。");
+    await impose.waitForFunction(() => document.getElementById("im-item-layer").value === "doc1:marks");
+    assert.equal(await imRoot.getAttribute("data-ui-impose"), null);
+    assert.equal(await imDie.inputValue(), "doc1:die");
+    await setImposeState("error");
+    await imRefresh.click();
+    await expectImposeStatus("模拟读取文档图层失败，请刷新后重试。");
+    assert.ok(await imRun.isDisabled());
+    assert.ok(await imDie.isDisabled() && await imItem.isDisabled());
+    await impose.screenshot({path:path.join(shots,"redesign-impose-272-error.png")});
+    await setImposeState("single");
+    await imRefresh.click();
+    await expectImposeStatus("至少需要两个图层，单图层文档请切到「按对象」。");
+    assert.ok(await imRun.isDisabled());
+    await impose.screenshot({path:path.join(shots,"redesign-impose-272-empty.png")});
+    await imObjectTab.click();
+    await expectImposeStatus(emptyObjectStatus);
+    await imPickItem.click();
+    await expectImposeStatus("已设拼版对象 3 个，请选中刀线并点击「设为刀线格位」。");
+    await imPickDie.click();
+    await expectImposeStatus("已设刀线格位（20 格），可以开始拼版。");
+    await imRun.click();
+    await impose.getByText(/已拼 20 格.*复制 20 个/).waitFor();
+    assert.equal(JSON.parse(await imRoot.getAttribute("data-ui-impose")).sourceMode, "object");
+    await impose.close();
     const split = await browser.newPage({viewport:{width:272,height:400}});
     await routeAssets(split);
     await split.addInitScript(mock);
@@ -226,6 +558,7 @@ async function routeAssets(page) {
     await layers.addInitScript(mock);
     await layers.goto("http://local.test/index.html#export");
     await layers.waitForFunction(() => !document.getElementById("export-run").disabled);
+    assert.equal(await layers.locator("#ex-board-aa,#ex-layer-aa").count(),0,"抗锯齿使用内置默认值");
     const firstBoardRow = layers.locator('#ex-boards .board[data-board-index="0"]');
     const firstBoardCheck = firstBoardRow.locator(".board-export-input");
     await firstBoardCheck.check();
@@ -237,7 +570,22 @@ async function routeAssets(page) {
     await layers.locator("#ex-tab-layers").click();
     await layers.locator("#ex-panel-layers").waitFor({state:"visible"});
     assert.equal(await layers.locator("#ex-layer-list .layer-row").count(),5,"图层列表完整性");
-    await layers.locator("#ex-layer-format").selectOption("jpg");
+    const formatChoices = layers.locator("#ex-layer-format");
+    const tiff = formatChoices.getByRole("radio",{name:"TIFF"});
+    const psd = formatChoices.getByRole("radio",{name:"PSD"});
+    const jpg = formatChoices.getByRole("radio",{name:"JPG"});
+    assert.equal(await tiff.getAttribute("aria-checked"),"true");
+    await jpg.click();
+    assert.equal(await jpg.getAttribute("aria-checked"),"true");
+    assert.match(await layers.locator("#ex-foot-hint").textContent(),/JPG/);
+    await jpg.press("ArrowLeft");
+    assert.equal(await psd.getAttribute("aria-checked"),"true");
+    assert.equal(await psd.getAttribute("tabindex"),"0");
+    assert.equal(await jpg.getAttribute("tabindex"),"-1");
+    assert.ok(await psd.evaluate(button => document.activeElement === button));
+    await layers.keyboard.press("ArrowRight");
+    assert.equal(await jpg.getAttribute("aria-checked"),"true");
+    assert.equal(await jpg.getAttribute("tabindex"),"0");
     await layers.locator("#ex-layer-scope").selectOption("active");
     const goldRow = layers.locator('.layer-row[data-layer-index="2"]');
     await goldRow.locator(".layer-export-input").check();
@@ -249,18 +597,30 @@ async function routeAssets(page) {
     assert.equal(await goldToggle.getAttribute("data-color"),"gray","再次一键翻转为灰度");
     const markRow = layers.locator('.layer-row[data-layer-index="0"]');
     const markPin = markRow.locator(".layer-pin");
+    const markCheck = markRow.locator(".layer-export-input");
+    await markCheck.check();
     await markPin.click();
     assert.equal(await markPin.getAttribute("aria-pressed"),"true","点击图钉应点亮常驻");
     assert.ok(await markRow.evaluate(e => e.classList.contains("is-carry")),"常驻图层需高亮");
+    assert.equal(await markCheck.isChecked(),false,"点亮常驻图钉时取消导出");
+    assert.equal(await markCheck.isVisible(),false,"常驻图层隐藏复选框");
+    assert.ok(await markCheck.isDisabled(),"常驻图层禁用复选框");
     assert.equal(await markRow.locator(".color-toggle").isVisible(),false,"常驻图层不显示色彩胶囊");
-    // 导出与常驻互斥
-    await markRow.locator(".layer-export-input").check();
-    assert.equal(await markPin.getAttribute("aria-pressed"),"false","勾选导出时取消常驻图钉");
     await markPin.click();
-    assert.equal(await markRow.locator(".layer-export-input").isChecked(),false,"点亮常驻图钉时取消导出");
+    assert.equal(await markPin.getAttribute("aria-pressed"),"false");
+    assert.ok(await markCheck.isVisible() && await markCheck.isEnabled(),"取消常驻后恢复复选框");
+    await markCheck.check();
+    await markPin.click();
+    assert.ok(await layers.locator("#export-run").evaluate(button => {
+      const rect = button.getBoundingClientRect();
+      const text = document.createRange();
+      text.selectNodeContents(button);
+      return rect.height <= 32 && rect.left >= 0 && rect.right <= innerWidth && text.getClientRects().length === 1;
+    }),"窄窗长提示下开始导出保持单行且按钮完整可见");
+    await layers.screenshot({path:path.join(shots,"redesign-export-layers-selected-272-light.png")});
     await layers.setViewportSize({width:348,height:648});
     assert.equal(await layers.locator("#ex-tab-layers").getAttribute("aria-selected"),"true");
-    assert.equal(await layers.locator("#ex-layer-format").inputValue(),"jpg");
+    assert.equal(await jpg.getAttribute("aria-checked"),"true");
     assert.equal(await layers.locator("#ex-layer-scope").inputValue(),"active");
     assert.ok(await goldRow.locator(".layer-export-input").isChecked());
     assert.equal(await goldToggle.getAttribute("data-color"),"gray");
@@ -273,6 +633,7 @@ async function routeAssets(page) {
     assert.deepEqual(layerReq.gray.boards,[],"图层页签导出不得带出画板灰度勾选项");
     assert.deepEqual(layerReq.carryLayers,[0],"常驻图层索引");
     assert.equal(layerReq.layerExport.format,"jpg");
+    assert.equal(layerReq.layerExport.antialias,"优化文字");
     assert.equal(layerReq.layerExport.scope,"active");
     assert.deepEqual(layerReq.layerExport.layers,[{index:2,name:"烫金",color:"gray"}],"按图层导出参数");
     // 切回画板: 先前画板勾选与色彩状态仍在，页脚不含常驻提示，且提交时按四色/灰度分流。
@@ -285,6 +646,8 @@ async function routeAssets(page) {
     const boardReq = JSON.parse(await layers.evaluate(() => document.documentElement.getAttribute("data-ui-export")));
     assert.equal(boardReq.cmyk.boards.length,1,"普通画板应分流到 cmyk 通道");
     assert.equal(boardReq.gray.boards.length,1,"工艺画板应分流到 gray 通道");
+    assert.equal(boardReq.cmyk.antialias,"优化文字");
+    assert.equal(boardReq.gray.antialias,"优化文字");
     assert.deepEqual(boardReq.layerExport.layers,[],"画板页签导出不得带出图层勾选项");
     assert.deepEqual(boardReq.carryLayers,[],"画板导出不携带常驻图层");
     await layers.close();

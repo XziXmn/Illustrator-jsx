@@ -41,7 +41,7 @@ namespace YunLi.Core
 {
     internal static class Program
     {
-        public const string Version = "0.4.6";
+        public const string Version = "0.4.7";
 
         internal static string AipPath;
         internal static string HostPath;
@@ -583,6 +583,8 @@ namespace YunLi.Core
         {
             try
             {
+                try { YunLi.Core.Update.EnsureFontOcr(assets, null); }
+                catch (Exception ocrEx) { Program.Log("font-ocr-ensure " + ocrEx.Message); }
                 string webRoot = Path.GetFullPath(Path.Combine(assets, "web"));
                 // file:// 的 origin 是 null，识别用的 Worker / wasm 会被浏览器拒绝。
                 webView.CoreWebView2.SetVirtualHostNameToFolderMapping(
@@ -884,12 +886,14 @@ namespace YunLi.Core
                         });
                         return;
                     }
-                    if (toolAction == "splitInspect" || toolAction == "splitRun"
+                    bool needNativeOnly = toolAction == "splitInspect" || toolAction == "splitRun"
                         || toolAction == "batchMaskInspect" || toolAction == "batchMaskRun"
-                        || toolAction == "spotSelectInspect" || toolAction == "spotSelectRun")
+                        || toolAction == "batchMaskAutoInspect" || toolAction == "batchMaskAutoRun"
+                        || toolAction == "imposeStatus" || toolAction == "imposeRun"
+                        || toolAction == "imposePickDies" || toolAction == "imposePickItems"
+                        || toolAction == "imposeClearObject";
+                    if (needNativeOnly || toolAction == "spotSelectInspect" || toolAction == "spotSelectRun")
                     {
-                        bool needNativeOnly = (toolAction == "splitInspect" || toolAction == "splitRun"
-                            || toolAction == "batchMaskInspect" || toolAction == "batchMaskRun");
                         Task<object> nativeOrFallback;
                         if (NativeShellBridge.Available)
                         {

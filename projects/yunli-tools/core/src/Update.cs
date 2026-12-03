@@ -158,7 +158,7 @@ namespace YunLi.Core
 
         // 轻量热更新安装:
         //   1. 解压 YunLiHot-<ver>.zip 到 %LOCALAPPDATA%\YunLi\hot\<ver>.staging\
-        //   2. 复用基线 WebView2/ONNX 运行时 DLL 与 WASM OCR 模型目录(junction/复制)
+        //   2. 复制基线 WebView2/ONNX 运行时 DLL 与 WASM OCR 资源
         //   3. 原子切换 hot\current.txt 并备份 hot\previous.txt 供异常自动回滚
         public static Dictionary<string, object> InstallHot(string zipPath, string version, string currentAssetsDir)
         {
@@ -214,22 +214,7 @@ namespace YunLi.Core
                 CopyMissingRuntimeDlls(AppDomain.CurrentDomain.BaseDirectory, staging);
                 CopyMissingRuntimeDlls(baselineAssets, staging);
 
-                // 复用基线的字体 WASM OCR 模型（~30MB），避免每个热更包重复下载
-                string dstFontOcr = Path.Combine(staging, "assets", "web", "font", "ocr");
-                if (!Directory.Exists(dstFontOcr))
-                {
-                    string srcFontOcr = null;
-                    string cand1 = string.IsNullOrEmpty(currentAssetsDir) ? null
-                        : Path.Combine(currentAssetsDir, "web", "font", "ocr");
-                    string cand2 = Path.Combine(baselineAssets, "web", "font", "ocr");
-                    if (!string.IsNullOrEmpty(cand1) && Directory.Exists(cand1)) srcFontOcr = cand1;
-                    else if (Directory.Exists(cand2)) srcFontOcr = cand2;
-                    if (!string.IsNullOrEmpty(srcFontOcr))
-                    {
-                        Directory.CreateDirectory(Path.GetDirectoryName(dstFontOcr));
-                        LinkOrCopyDirectory(srcFontOcr, dstFontOcr);
-                    }
-                }
+                EnsureFontOcr(Path.Combine(staging, "assets"), currentAssetsDir);
 
                 if (Directory.Exists(targetDir)) SafeDeleteDir(targetDir);
                 Directory.Move(staging, targetDir);
@@ -329,24 +314,43 @@ namespace YunLi.Core
             }
         }
 
-        static void LinkOrCopyDirectory(string sourceDir, string destDir)
+        public static void EnsureFontOcr(string assetsDir, string fallbackAssetsDir)
         {
-            try
+            if (string.IsNullOrEmpty(assetsDir)) return;
+            string relative = Path.Combine("web", "font", "ocr");
+            string dest = Path.GetFullPath(Path.Combine(assetsDir, relative));
+            bool exists = Directory.Exists(dest);
+            bool isLink = exists && (File.GetAttributes(dest) & FileAttributes.ReparsePoint) != 0;
+            if (!isLink && HasFontOcrFiles(dest)) return;
+
+            string baseline = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData),
+                "YunLi", "assets");
+            foreach (string sourceAssets in new string[] { baseline, fallbackAssetsDir })
             {
-                ProcessStartInfo psi = new ProcessStartInfo();
-                psi.FileName = "cmd.exe";
-                psi.Arguments = "/c mklink /J \"" + destDir + "\" \"" + sourceDir + "\"";
-                psi.UseShellExecute = false;
-                psi.CreateNoWindow = true;
-                psi.WindowStyle = ProcessWindowStyle.Hidden;
-                using (Process p = Process.Start(psi))
+                if (string.IsNullOrEmpty(sourceAssets)) continue;
+                string source = Path.GetFullPath(Path.Combine(sourceAssets, relative));
+                if (string.Equals(source, dest, StringComparison.OrdinalIgnoreCase) || !HasFontOcrFiles(source)) continue;
+
+                // 先复制完整目录，避免复制中断后把残缺资源留在 WebView2 的资源路径上。
+                string staged = dest + ".copy-" + Guid.NewGuid().ToString("N");
+                try
                 {
-                    p.WaitForExit(5000);
-                    if (p.ExitCode == 0 && Directory.Exists(destDir)) return;
+                    CopyDirectoryRecursive(source, staged);
+                    if (exists) Directory.Delete(dest, !isLink);
+                    Directory.Move(staged, dest);
                 }
+                finally
+                {
+                    if (Directory.Exists(staged)) Directory.Delete(staged, true);
+                }
+                return;
             }
-            catch (Exception) { }
-            CopyDirectoryRecursive(sourceDir, destDir);
+        }
+
+        static bool HasFontOcrFiles(string dir)
+        {
+            return File.Exists(Path.Combine(dir, "paddle", "ort.wasm.min.js")) &&
+                File.Exists(Path.Combine(dir, "tesseract.min.js"));
         }
 
         static void CopyDirectoryRecursive(string src, string dst)

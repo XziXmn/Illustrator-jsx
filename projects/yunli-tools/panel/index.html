@@ -5,8 +5,8 @@
 <meta name="viewport" content="width=device-width,initial-scale=1">
 <meta http-equiv="Content-Security-Policy" content="default-src 'self'; img-src 'self' data:; style-src 'self'; script-src 'self' 'wasm-unsafe-eval'; worker-src 'self' blob:; connect-src 'self'; object-src 'none'">
 <title>YunLi 工具箱</title>
-<link rel="stylesheet" href="style.css?v=40">
-<link rel="stylesheet" href="font/style.css?v=40">
+<link rel="stylesheet" href="style.css?v=49">
+<link rel="stylesheet" href="font/style.css?v=49">
 <script src="js/theme-boot.js"></script>
 </head>
 <body>
@@ -91,11 +91,12 @@
       </div>
       <div id="ex-panel-boards" class="export-tabpanel" role="tabpanel" aria-labelledby="ex-tab-boards">
         <div class="export-workspace">
-          <section id="ex-board-params" class="zone export-params-zone">
-            <header class="channel-head"><h2>输出参数</h2></header>
-            <div class="export-param-grid">
-              <label class="field">抗锯齿<select id="ex-board-aa" aria-label="画板抗锯齿"><option>无</option><option>优化图稿</option><option selected>优化文字</option></select></label>
-              <label class="field">PPI<select id="ex-board-ppi" aria-label="画板 PPI"><option>72</option><option>150</option><option>300</option><option selected>360</option><option>600</option></select></label>
+          <section id="ex-board-params" class="zone export-params-zone" aria-label="输出参数">
+            <div class="export-param-list">
+              <label class="field export-param-row">
+                <span class="param-label">分辨率 (PPI)</span>
+                <select id="ex-board-ppi" aria-label="画板 PPI"><option>72</option><option>150</option><option>300</option><option selected>360</option><option>600</option></select>
+              </label>
             </div>
           </section>
           <section id="ex-boards-section" class="zone export-list-zone">
@@ -106,13 +107,24 @@
       </div>
       <div id="ex-panel-layers" class="export-tabpanel" role="tabpanel" aria-labelledby="ex-tab-layers" hidden>
         <div class="export-workspace">
-          <section id="ex-layer-params" class="zone export-params-zone">
-            <header class="channel-head"><h2>输出参数</h2></header>
-            <div class="export-param-grid">
-              <label class="field">格式<select id="ex-layer-format" aria-label="按图层导出格式"><option value="tif" selected>TIFF</option><option value="psd">PSD</option><option value="jpg">JPG</option></select></label>
-              <label class="field">PPI<select id="ex-layer-ppi" aria-label="按图层 PPI"><option>72</option><option>150</option><option>300</option><option selected>360</option><option>600</option></select></label>
-              <label class="field">抗锯齿<select id="ex-layer-aa" aria-label="按图层抗锯齿"><option>无</option><option>优化图稿</option><option selected>优化文字</option></select></label>
-              <label class="field">画板<select id="ex-layer-scope" aria-label="按图层导出画板范围"><option value="all" selected>全部画板</option><option value="active">当前画板</option></select></label>
+          <section id="ex-layer-params" class="zone export-params-zone" aria-label="输出参数">
+            <div class="export-param-list">
+              <div class="field export-param-row">
+                <span id="ex-layer-format-label" class="param-label">格式</span>
+                <div id="ex-layer-format" class="segmented" role="radiogroup" aria-labelledby="ex-layer-format-label" data-value="tif">
+                  <button type="button" class="seg-btn" role="radio" data-value="tif" aria-checked="true">TIFF</button>
+                  <button type="button" class="seg-btn" role="radio" data-value="psd" aria-checked="false" tabindex="-1">PSD</button>
+                  <button type="button" class="seg-btn" role="radio" data-value="jpg" aria-checked="false" tabindex="-1">JPG</button>
+                </div>
+              </div>
+              <label class="field export-param-row">
+                <span class="param-label">分辨率 (PPI)</span>
+                <select id="ex-layer-ppi" aria-label="按图层 PPI"><option>72</option><option>150</option><option>300</option><option selected>360</option><option>600</option></select>
+              </label>
+              <label class="field export-param-row">
+                <span class="param-label">画板范围</span>
+                <select id="ex-layer-scope" aria-label="按图层导出画板范围"><option value="all" selected>全部画板</option><option value="active">当前画板</option></select>
+              </label>
             </div>
           </section>
           <section id="ex-layers-section" class="zone export-list-zone">
@@ -168,25 +180,100 @@
   <div class="page-scroll">
     <header class="page-heading"><h1 id="batchmask-title">批量蒙版</h1></header>
     <div class="sheet spot-sheet">
+      <div class="modes bm-modes" role="tablist" aria-label="批量蒙版方式">
+        <button id="bm-tab-diecut" class="secondary" type="button" role="tab" aria-selected="true" aria-controls="bm-panel-diecut" tabindex="0">按刀线</button>
+        <button id="bm-tab-artboard" class="secondary" type="button" role="tab" aria-selected="false" aria-controls="bm-panel-artboard" tabindex="-1">按画板</button>
+        <button id="bm-tab-object" class="secondary" type="button" role="tab" aria-selected="false" aria-controls="bm-panel-object" tabindex="-1">按对象</button>
+      </div>
       <div class="export-context">
         <p id="bm-status" class="status" role="status" aria-live="polite">同时选中刀线与被蒙版对象。</p>
         <button id="bm-refresh" class="icon-button" type="button" aria-label="刷新选区识别" title="刷新选区识别"></button>
       </div>
-      <section class="zone">
-        <p id="bm-meta" class="hint split-meta">未识别到选区对象。</p>
-        <div class="rule"></div>
-        <div class="spot-cond-row">
-          <label class="field inline-field">刀线<select id="bm-detect" aria-label="刀线识别方式"><option value="auto">无填充优先</option><option value="top">最顶层对象</option></select></label>
-          <label class="field inline-field" title="正值外扩刀线范围，负值内缩刀线范围">容差<span class="input-unit"><input id="bm-tol" value="0" inputmode="decimal" aria-label="匹配容差"><span>mm</span></span></label>
-        </div>
-        <div class="stack spot-checks">
-          <label class="check" title="跳过覆盖范围内没有内容对象的刀线，保持原样不动"><input id="bm-skip" type="checkbox" checked>跳过无重叠刀线</label>
-          <label class="check" title="建立蒙版前，将各刀线内匹配到的下方对象按该刀线几何中心居中对齐"><input id="bm-center" type="checkbox">下方对象按刀线居中</label>
-        </div>
-      </section>
+      <div id="bm-panel-diecut" role="tabpanel" aria-labelledby="bm-tab-diecut">
+        <section class="zone">
+          <p id="bm-meta" class="hint split-meta">未识别到选区对象。</p>
+          <div class="rule"></div>
+          <div class="spot-cond-row">
+            <label class="field inline-field">刀线<select id="bm-detect" aria-label="刀线识别方式"><option value="auto">无填充优先</option><option value="top">最顶层对象</option></select></label>
+            <label class="field inline-field" title="正值外扩刀线范围，负值内缩刀线范围">容差<span class="input-unit"><input id="bm-tol" value="0" inputmode="decimal" aria-label="匹配容差"><span>mm</span></span></label>
+          </div>
+          <div class="stack spot-checks">
+            <label class="check" title="跳过覆盖范围内没有内容对象的刀线，保持原样不动"><input id="bm-skip" type="checkbox" checked>跳过无重叠刀线</label>
+            <label class="check" title="建立蒙版前，将各刀线内匹配到的下方对象按该刀线几何中心居中对齐"><input id="bm-center" type="checkbox">下方对象按刀线居中</label>
+          </div>
+        </section>
+      </div>
+      <div id="bm-panel-artboard" role="tabpanel" aria-labelledby="bm-tab-artboard" hidden>
+        <section class="zone bm-params-zone">
+          <p id="bm-ab-meta" class="hint split-meta">正在读取画板信息…</p>
+          <div class="rule"></div>
+          <div class="export-param-list">
+            <div class="field export-param-row">
+              <span id="bm-ab-shape-label" class="param-label">蒙版形状</span>
+              <div id="bm-ab-shape" class="segmented" role="radiogroup" aria-labelledby="bm-ab-shape-label" data-value="rect">
+                <button class="seg-btn" type="button" role="radio" data-value="rect" aria-checked="true" tabindex="0">矩形</button>
+                <button class="seg-btn" type="button" role="radio" data-value="circle" aria-checked="false" tabindex="-1">正圆</button>
+                <button class="seg-btn" type="button" role="radio" data-value="ellipse" aria-checked="false" tabindex="-1">椭圆</button>
+              </div>
+            </div>
+            <label class="field export-param-row"><span class="param-label">画板范围</span>
+              <select id="bm-ab-scope"><option value="all" selected>全部画板</option><option value="active">当前画板</option></select>
+            </label>
+            <label class="field export-param-row"><span class="param-label">对象来源</span>
+              <select id="bm-ab-target"><option value="all">画板内全部</option><option value="selected">仅所选对象</option></select>
+            </label>
+            <div class="field export-param-row">
+              <span id="bm-ab-size-label" class="param-label">蒙版尺寸</span>
+              <span id="bm-ab-size-rect" class="bm-size-inputs">
+                <input id="bm-ab-w" inputmode="decimal" aria-label="画板蒙版宽度" placeholder="—">
+                <span class="bm-size-sep" aria-hidden="true">×</span>
+                <input id="bm-ab-h" inputmode="decimal" aria-label="画板蒙版高度" placeholder="—">
+              </span>
+              <input id="bm-ab-d" inputmode="decimal" aria-label="画板蒙版直径" placeholder="—" hidden>
+            </div>
+            <label class="field export-param-row"><span class="param-label">边距</span>
+              <input id="bm-ab-margin" value="0" inputmode="decimal" aria-label="画板蒙版边距">
+            </label>
+          </div>
+          <div class="stack spot-checks">
+            <label id="bm-ab-keep-wrap" class="check" title="各可编辑图层分别建立蒙版，仅所选对象时每个画板合并建组"><input id="bm-ab-keep-layer" type="checkbox" checked>按原图层分别建组</label>
+          </div>
+        </section>
+      </div>
+      <div id="bm-panel-object" role="tabpanel" aria-labelledby="bm-tab-object" hidden>
+        <section class="zone bm-params-zone">
+          <p id="bm-obj-meta" class="hint split-meta">未识别到选区对象。</p>
+          <div class="rule"></div>
+          <div class="export-param-list">
+            <div class="field export-param-row">
+              <span id="bm-obj-shape-label" class="param-label">蒙版形状</span>
+              <div id="bm-obj-shape" class="segmented" role="radiogroup" aria-labelledby="bm-obj-shape-label" data-value="rect">
+                <button class="seg-btn" type="button" role="radio" data-value="rect" aria-checked="true" tabindex="0">矩形</button>
+                <button class="seg-btn" type="button" role="radio" data-value="circle" aria-checked="false" tabindex="-1">正圆</button>
+                <button class="seg-btn" type="button" role="radio" data-value="ellipse" aria-checked="false" tabindex="-1">椭圆</button>
+              </div>
+            </div>
+            <label class="field export-param-row"><span class="param-label">组合方式</span>
+              <select id="bm-obj-group"><option value="each">逐个建蒙版</option><option value="combined">合并为一个</option></select>
+            </label>
+            <div class="field export-param-row">
+              <span id="bm-obj-size-label" class="param-label">蒙版尺寸</span>
+              <span id="bm-obj-size-rect" class="bm-size-inputs">
+                <input id="bm-obj-w" inputmode="decimal" aria-label="对象蒙版宽度" placeholder="—">
+                <span class="bm-size-sep" aria-hidden="true">×</span>
+                <input id="bm-obj-h" inputmode="decimal" aria-label="对象蒙版高度" placeholder="—">
+              </span>
+              <input id="bm-obj-d" inputmode="decimal" aria-label="对象蒙版直径" placeholder="—" hidden>
+            </div>
+            <label class="field export-param-row"><span class="param-label">边距</span>
+              <input id="bm-obj-margin" value="0" inputmode="decimal" aria-label="对象蒙版边距">
+            </label>
+          </div>
+        </section>
+      </div>
     </div>
   </div>
-  <div class="page-foot"><div class="page-actions"><p class="hint">按刀线建立剪切蒙版</p><button id="bm-run" class="primary" type="button" disabled>开始蒙版</button></div></div>
+  <div class="page-foot"><div class="page-actions"><p id="bm-foot-hint" class="hint">按刀线建立剪切蒙版</p><button id="bm-run" class="primary" type="button" disabled>开始蒙版</button></div></div>
 </main>
 <main id="view-spotselect" class="page tool-page" aria-labelledby="spotselect-title" hidden>
   <div class="page-scroll">
@@ -215,6 +302,81 @@
   </div>
   <div class="page-foot"><div class="page-actions"><p class="hint">仅选可见未锁定对象</p><button id="ss-run" class="primary" type="button" disabled>选择对象</button></div></div>
 </main>
+<main id="view-impose" class="page tool-page" aria-labelledby="impose-title" hidden>
+  <div class="page-scroll">
+    <header class="page-heading"><h1 id="impose-title">自动拼版</h1></header>
+    <div class="sheet spot-sheet">
+      <div class="modes impose-modes" role="tablist" aria-label="拼版来源方式">
+        <button id="im-tab-layer" class="secondary" type="button" role="tab" aria-selected="true" aria-controls="im-panel-layer" tabindex="0">按图层</button>
+        <button id="im-tab-object" class="secondary" type="button" role="tab" aria-selected="false" aria-controls="im-panel-object" tabindex="-1">按对象</button>
+      </div>
+      <div class="export-context">
+        <p id="im-status" class="status" role="status" aria-live="polite">正在读取文档图层…</p>
+        <button id="im-refresh" class="icon-button" type="button" aria-label="刷新拼版来源" title="刷新拼版来源"></button>
+      </div>
+      <div id="im-panel-layer" role="tabpanel" aria-labelledby="im-tab-layer">
+        <section class="zone impose-params-zone" aria-label="按图层选择">
+          <div class="export-param-list">
+            <label class="field export-param-row"><span class="param-label">刀线图层</span>
+              <select id="im-die-layer" disabled><option value="">无可用图层</option></select>
+            </label>
+            <label class="field export-param-row"><span class="param-label">对象图层</span>
+              <select id="im-item-layer" disabled><option value="">无可用图层</option></select>
+            </label>
+          </div>
+          <div class="rule" hidden></div>
+          <p id="im-meta" class="hint split-meta" hidden></p>
+        </section>
+      </div>
+      <div id="im-panel-object" role="tabpanel" aria-labelledby="im-tab-object" hidden>
+        <section class="zone impose-params-zone" aria-label="按对象选择">
+          <div class="export-param-list">
+            <div class="field export-param-row"><span class="param-label">刀线格位</span>
+              <button id="im-pick-dies" class="secondary impose-pick-btn" type="button" title="将画布当前选中的刀线或刀线组设为拼版格位" disabled>设为刀线格位</button>
+            </div>
+            <div class="field export-param-row"><span class="param-label">拼版对象</span>
+              <button id="im-pick-items" class="secondary impose-pick-btn" type="button" title="将画布当前选中的图稿对象设为拼版对象" disabled>设为拼版对象</button>
+            </div>
+          </div>
+          <div class="rule"></div>
+          <div class="impose-meta-row">
+            <p id="im-obj-meta" class="hint split-meta">刀线 0 格 · 对象 0 个</p>
+            <button id="im-clear-object" class="link" type="button" hidden>清空</button>
+          </div>
+        </section>
+      </div>
+      <section class="zone impose-params-zone" aria-label="拼版参数">
+        <div class="export-param-list">
+          <div class="field export-param-row">
+            <span id="im-placement-label" class="param-label">排布方式</span>
+            <div id="im-placement" class="segmented" role="radiogroup" aria-labelledby="im-placement-label" data-value="move">
+              <button class="seg-btn" type="button" role="radio" data-value="move" aria-checked="true" tabindex="0">移动</button>
+              <button class="seg-btn" type="button" role="radio" data-value="copy" aria-checked="false" tabindex="-1">复制</button>
+            </div>
+          </div>
+          <label class="field export-param-row"><span class="param-label">格位顺序</span>
+            <select id="im-order">
+              <option value="h-lr-tb">水平 · 左到右</option><option value="h-rl-tb">水平 · 右到左</option>
+              <option value="h-snake-lr">水平蛇形 · 左上起</option><option value="h-lr-bt">水平 · 左下起</option>
+              <option value="v-tb-lr">纵向 · 先左列</option><option value="v-tb-rl">纵向 · 先右列</option>
+              <option value="v-snake-tb">纵向蛇形 · 左上起</option><option value="v-bt-lr">纵向 · 左下起</option>
+            </select>
+          </label>
+          <label class="field export-param-row"><span class="param-label">填充规则</span>
+            <select id="im-fill"><option value="once">按序一对一</option><option value="cycle">循环铺满</option><option value="group">连续均分</option></select>
+          </label>
+          <label class="field export-param-row"><span class="param-label">对象顺序</span>
+            <select id="im-item-order"><option value="pos_h">画布横向</option><option value="pos_v">画布纵向</option><option value="layer">图层堆叠顺序</option></select>
+          </label>
+          <label class="field export-param-row"><span class="param-label">旋转角度</span>
+            <select id="im-rotate"><option value="0">保持原方向</option><option value="90">顺时针 90°</option><option value="180">旋转 180°</option><option value="270">逆时针 90°</option><option value="auto">自动贴合横竖</option></select>
+          </label>
+        </div>
+      </section>
+    </div>
+  </div>
+  <div class="page-foot"><div class="page-actions"><p id="im-foot-hint" class="hint">居中对齐，可 Ctrl+Z 撤回</p><button id="im-run" class="primary" type="button" disabled>开始拼版</button></div></div>
+</main>
 <main id="view-fonts" class="page font-page" hidden><div class="page-scroll"><p class="status">请先构建项目以加载字体工具。</p></div></main>
 <dialog id="artboard-preview" class="artboard-preview" aria-labelledby="preview-title">
   <header class="preview-head"><strong id="preview-title">画板预览</strong><button id="preview-close" type="button" class="icon-button" aria-label="关闭画板预览"></button></header>
@@ -222,15 +384,15 @@
   <div id="preview-stage" class="preview-stage"><img id="preview-image" alt="画板内容" hidden></div>
   <div class="preview-foot"><span class="hint">画板内容预览</span><button id="preview-scale" class="secondary" type="button" disabled>原尺寸</button></div>
 </dialog>
-<script src="js/bridge.js?v=40"></script>
-<script src="js/tool-bridge.js?v=40"></script>
-<script src="js/nav.js?v=40"></script>
-<script src="js/update.js?v=40"></script>
-<script src="js/font-loader.js?v=40"></script>
-<script src="js/home.js?v=40"></script>
-<script src="js/export-preview.js?v=40"></script>
-<script src="js/tools.js?v=40"></script>
-<script src="js/pdf.js?v=40"></script>
-<script src="js/spot-tools.js?v=40"></script>
+<script src="js/bridge.js?v=49"></script>
+<script src="js/tool-bridge.js?v=49"></script>
+<script src="js/nav.js?v=49"></script>
+<script src="js/update.js?v=49"></script>
+<script src="js/font-loader.js?v=49"></script>
+<script src="js/home.js?v=49"></script>
+<script src="js/export-preview.js?v=49"></script>
+<script src="js/tools.js?v=49"></script>
+<script src="js/pdf.js?v=49"></script>
+<script src="js/spot-tools.js?v=49"></script>
 </body>
 </html>

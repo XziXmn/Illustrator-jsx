@@ -11,7 +11,11 @@
       var node = document.createElement("script");
       node.src = new URL(file + "?v=25", base).href;
       node.onload = function () { loaded[file] = true; resolve(); };
-      node.onerror = function () { node.remove(); reject(Error("字体资源加载失败，请重试或重新构建项目。")); };
+      node.onerror = function () {
+        node.remove();
+        if (window.console && console.error) console.error("YunLi font asset failed:", file);
+        reject(Error("字体资源加载失败（" + file + "），请重试或重新构建项目。"));
+      };
       document.head.appendChild(node);
     });
   }

@@ -6,6 +6,7 @@
     home:'<path d="m3 10 9-7 9 7v10H3Z"/><path d="M9 20v-7h6v7"/>',
     marks:'<path d="M4 8V4h4m8 0h4v4m0 8v4h-4M8 20H4v-4M12 8v8m-4-4h8"/>',
     export:'<path d="M12 3v12m-4-4 4 4 4-4M4 15v5h16v-5"/>',
+    impose:'<rect x="4" y="3" width="6" height="7" rx="1"/><rect x="14" y="3" width="6" height="7" rx="1"/><rect x="4" y="14" width="6" height="7" rx="1"/><rect x="14" y="14" width="6" height="7" rx="1"/>',
     fonts:'<path d="M4 20 10 4h4l6 16M7 13h10"/>',
     pdf:'<path d="M7 3h7l5 5v13H7Z"/><path d="M14 3v5h5M9 17c1-2 5-2 6 0"/>',
     split:'<rect x="3" y="3" width="18" height="18" rx="2"/><path d="M9 3v18M15 3v18M3 12h18"/>',
@@ -37,13 +38,14 @@
     { id:"prepress", title:"印前制作", items:[
       { id:"marks", title:"印刷标记", desc:"角线、马克点、分色与文档信息", view:"marks" },
       { id:"export", title:"文件导出", desc:"按画板或图层导出四色、工艺 TIFF、PSD、JPG，可指定常驻图层", view:"export" },
+      { id:"impose", title:"自动拼版", desc:"按刀线格位顺序自动拼版，支持横向、纵向、蛇形与直接移动", view:"impose" },
       { id:"check", title:"印前检查", desc:"上机前检查稿件", disabled:true },
       { id:"pdf", title:"PDF 转曲", desc:"用预览数据去掉缺字体和缺图片", view:"pdf" }
     ] },
     { id:"design", title:"设计处理", items:[
       { id:"fonts", title:"字体与文字", desc:"转曲恢复、文字提取与合并拆分", view:"fonts" },
       { id:"split", title:"图片分切", desc:"按矩形刀线无损分割嵌入位图", view:"split" },
-      { id:"batchmask", title:"批量蒙版", desc:"按刀线覆盖范围建立剪切蒙版并支持居中对齐", view:"batchmask" },
+      { id:"batchmask", title:"批量蒙版", desc:"按刀线、画板或对象建立剪切蒙版，支持矩形、正圆、椭圆、边距与刀线居中对齐", view:"batchmask" },
       { id:"spotselect", title:"专色选择", desc:"按专色百分比选择等于、大于或小于的对象", view:"spotselect" },
       { id:"barcode", title:"条码生成", desc:"创建印刷条码", disabled:true }
     ] }

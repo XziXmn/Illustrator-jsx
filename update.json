@@ -1,14 +1,14 @@
 {
-    "version":  "0.4.6",
-    "tag":  "yunli-v0.4.6",
+    "version":  "0.4.7",
+    "tag":  "yunli-v0.4.7",
     "asset":  "YunLiTools.aip",
-    "sha256":  "a742ecf24487d56b5fef93171555f18399085302f486f7b69ad22e8ad33eafa5",
+    "sha256":  "50829933e2a355ffd20271e3da5bbd8de2229966f4608409d4bab09ef424b66b",
     "shellVersion":  2,
     "hot":  {
-                "asset":  "YunLiHot-0.4.6.zip",
-                "sha256":  "adb18c39b24db51e725ee873e87db1c1851b48ce138de01737dea9aa696c196d",
+                "asset":  "YunLiHot-0.4.7.zip",
+                "sha256":  "7f705fba1dd155c9329b17a378c77acef64c0e7a9da05988c2a379d8740581d9",
                 "minShell":  2
             },
-    "notes":  "文件导出重构为画板/图层双页签，支持按图层导出 TIFF/PSD/JPG、常驻图层图钉与行内四色/灰度一键翻转。图片分切改为在原图层上执行，跨图层以刀线所在图层为主，并默认勾选删除原图。",
-    "published":  "2026-12-01"
+    "notes":  "新增自动拼版（支持按图层自动预选与按对象自由指定两种模式）；批量蒙版新增按画板/按对象自动蒙版与尺寸编辑，默认处理全部画板；优化文件导出参数布局、热更新字体 OCR 资源复制及同版本完整包覆盖判断。",
+    "published":  "2026-12-03"
 }

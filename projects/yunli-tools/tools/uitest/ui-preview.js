@@ -2,6 +2,16 @@
 (function () {
   "use strict";
   var listeners = [];
+  var pickedImposeDies = 0;
+  var pickedImposeItems = 0;
+  var imposeLayers = [
+    { id: "doc1:die", name: "刀线", visible: true, editable: false, depth: 0, dieCount: 20, rows: 4, cols: 5 },
+    { id: "doc1:cards", name: "印刷（四色）", visible: true, editable: true, depth: 0, itemCount: 16 },
+    { id: "doc1:marks", name: "印刷标记", visible: true, editable: true, depth: 0, itemCount: 4 },
+    { id: "doc1:empty", name: "空白图层", visible: true, editable: true, depth: 0 },
+    { id: "doc1:locked", name: "锁定图稿", visible: true, editable: false, depth: 0, itemCount: 8 },
+    { id: "doc1:hidden", name: "长名称隐藏工艺图层-用于验证下拉省略", visible: false, editable: true, depth: 1, itemCount: 6 }
+  ];
   var pixel = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+jRZkAAAAASUVORK5CYII=";
   var fonts = [
     { name: "MicrosoftYaHei", family: "微软雅黑", style: "Regular" },
@@ -96,6 +106,104 @@
           count: 12, skipped: 0, duplicated: 2, maskedItems: 16,
           aligned: bp.centerAlign ? 12 : 0, dieCutCount: 12, elapsedMs: 85, usedMode: "nofill"
         });
+      }
+      if (action === "batchMaskAutoInspect" || action === "batchMaskAutoRun") {
+        var mask = message.payload.payload;
+        var pageState = document.documentElement.getAttribute("data-ui-bm-auto-state");
+        if (pageState === "error") return reply(message, null, "模拟读取蒙版范围失败，请刷新后重试。");
+        var byBoard = mask.mode === "artboard";
+        var allBoards = mask.artboardScope === "all";
+        var sizes = [mask.widthMm, mask.heightMm];
+        if (sizes.some(function (n) { return n != null && !(n >= 0.1 && n <= 50000); })) {
+          return reply(message, null, "蒙版尺寸必须在 0.1 到 50000 mm 之间。");
+        }
+        var collapsed = sizes.every(function (n) { return n == null; }) && mask.marginMm <= -120;
+        var mixed = pageState === "mixed";
+        var combined = mask.groupMode === "combined";
+        var selected = pageState === "unselected" ? 0 : byBoard ? 3 : 5;
+        var empty = pageState === "empty" || (!selected && (!byBoard || mask.targetScope === "selected"));
+        var targetBoards = collapsed ? 0 : allBoards ? 4 : 1;
+        var matchedBoards = collapsed || empty ? 0 : allBoards ? 3 : 1;
+        var matchedItems = !matchedBoards ? 0 : mask.targetScope === "selected" ? selected : allBoards ? 9 : 4;
+        var valid = empty || collapsed ? 0 : selected;
+        if (action === "batchMaskAutoInspect") {
+          if (byBoard) return reply(message, {
+            artboardCount: 4, activeIndex: 0, activeName: "正面包装-带工艺分色和刀线的长名称画板",
+            activeWidthMm: 210, activeHeightMm: 297, selectedCount: selected,
+            targetArtboards: targetBoards, matchedArtboards: matchedBoards, matchedItems: matchedItems,
+            layerCount: matchedItems ? 2 : 0, invalidBounds: collapsed ? 1 : 0,
+            baseCount: allBoards ? 4 : 1, widthMm: 210, heightMm: 297, diameterMm: 210,
+            uniformWidth: !allBoards || !mixed, uniformHeight: !allBoards || !mixed, uniformDiameter: !allBoards || !mixed
+          });
+          return reply(message, {
+            selectedCount: selected, validCount: valid, invalidCount: selected - valid,
+            baseCount: selected && combined ? 1 : selected,
+            widthMm: combined ? 180 : 88, heightMm: combined ? 120 : 63, diameterMm: combined ? 120 : 63,
+            uniformWidth: combined || !mixed, uniformHeight: combined || !mixed, uniformDiameter: combined || !mixed
+          });
+        }
+        document.documentElement.setAttribute("data-ui-batchmask-auto", JSON.stringify(mask));
+        return reply(message, {
+          count: byBoard ? matchedBoards * (mask.keepLayers ? 2 : 1) : mask.groupMode === "combined" ? 1 : valid,
+          skipped: byBoard ? targetBoards - matchedBoards : selected - valid,
+          duplicated: byBoard && matchedBoards > 1 ? 2 : 0,
+          maskedItems: byBoard ? matchedItems : valid, artboardCount: byBoard ? matchedBoards : 0,
+          invalidBounds: byBoard ? (collapsed ? 1 : 0) : selected - valid,
+          selectedCount: selected, groupMode: mask.groupMode || "each", elapsedMs: 64, shape: mask.shape
+        });
+      }
+      if (["imposeStatus", "imposeRun", "imposePickDies", "imposePickItems", "imposeClearObject"].indexOf(action) >= 0) {
+        var im = message.payload.payload || {};
+        var page = document.documentElement;
+        var state = page.getAttribute("data-ui-impose-state");
+        if (state === "error") return reply(message, null, "模拟读取文档图层失败，请刷新后重试。");
+        var layers = imposeLayers.slice();
+        if (state === "single") layers = [Object.assign({}, layers[0], { editable: true })];
+        if (state === "reordered") layers.unshift(layers.splice(2, 1)[0]);
+        if (state === "missing") layers.splice(1, 1);
+        var running = action === "imposeRun";
+        var objectMode = im.sourceMode === "object";
+        var die, item, same, dieCount, itemCount;
+        if (objectMode) {
+          if (action === "imposePickDies") {
+            if (state === "pick-empty") return reply(message, null, "请先在画布中选中闭合刀线或格位对象。");
+            pickedImposeDies = 20;
+          }
+          if (action === "imposePickItems") {
+            if (state === "pick-empty") return reply(message, null, "请先在画布中选中要拼版的可见、未锁定对象。");
+            pickedImposeItems = 3;
+          }
+          if (action === "imposeClearObject") pickedImposeDies = pickedImposeItems = 0;
+          dieCount = pickedImposeDies;
+          itemCount = pickedImposeItems;
+        } else {
+          die = layers.find(function (layer) { return layer.id === im.dieLayerId; });
+          item = layers.find(function (layer) { return layer.id === im.itemLayerId; });
+          if (running && (!die || !item)) {
+            return reply(message, null, "所选图层已变更或文档已切换，请重新核对图层后再拼版。");
+          }
+          if (!die) die = layers.find(function (layer) { return layer.dieCount && layer !== item; }) || layers[0];
+          if (!item) item = layers.find(function (layer) { return layer.id === "doc1:cards" && layer !== die; }) ||
+            layers.find(function (layer) { return layer.editable && layer.visible && layer.itemCount && layer !== die; }) || layers[0];
+          same = die === item;
+          dieCount = !same && die.visible ? die.dieCount || 0 : 0;
+          itemCount = !same && item.visible && item.editable ? item.itemCount || 0 : 0;
+        }
+        if (!running) return reply(message, {
+          layers: layers, sourceMode: objectMode ? "object" : "layer",
+          dieLayerId: die ? die.id : "", itemLayerId: item ? item.id : "", dieCount: dieCount, itemCount: itemCount,
+          pickedDieCount: pickedImposeDies, pickedItemCount: pickedImposeItems,
+          rows: dieCount ? 4 : 0, cols: dieCount ? 5 : 0,
+          sameLayer: !!same, dieHidden: !!die && !die.visible, itemHidden: !!item && !item.visible,
+          itemLocked: !!item && !item.editable, itemTemplate: false
+        });
+        if (!dieCount || !itemCount) return reply(message, null, "当前模式没有可用的格位或对象。");
+        page.setAttribute("data-ui-impose", JSON.stringify(im));
+        var placed = im.fillMode === "once" ? Math.min(dieCount, itemCount) : dieCount;
+        var used = Math.min(placed, itemCount);
+        var moved = im.placement === "move" ? used : 0;
+        return reply(message, { placed: placed, moved: moved, copied: placed - moved,
+          emptySlots: dieCount - placed, unusedItems: itemCount - used, elapsedMs: 41 });
       }
       if (action === "spotSelectInspect") return reply(message, {
         spots: ["烫金", "白墨", "PANTONE 1205 C"], selection: 1,

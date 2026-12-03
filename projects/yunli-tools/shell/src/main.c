@@ -155,7 +155,7 @@ static const char kSuiteNotifier[]    = "AI Notifier Suite";
 
 #define YUNLI_SHELL_VERSION 2
 #ifndef YUNLI_BASE_VERSION
-#define YUNLI_BASE_VERSION  "0.4.6"
+#define YUNLI_BASE_VERSION  "0.4.7"
 #endif
 
 /* ---------------- 全局状态 ---------------- */
@@ -345,7 +345,7 @@ static BOOL GetHotRoot(wchar_t *out, DWORD cch)
     return TRUE;
 }
 
-/* 若存在有效且不低于当前 .aip 基线版本的热更目录, 返回其路径 */
+/* 若存在有效且严格高于当前 .aip 基线版本的热更目录, 返回其路径 */
 static BOOL ReadActiveHotDir(wchar_t *outDir, DWORD cch)
 {
     wchar_t hotRoot[MAX_PATH], curFile[MAX_PATH];
@@ -356,8 +356,8 @@ static BOOL ReadActiveHotDir(wchar_t *outDir, DWORD cch)
     char ver[64];
     if (!ReadTrimmedFileA(curFile, ver, sizeof(ver))) return FALSE;
     if (!SafeVersionA(ver)) return FALSE;
-    /* 用户安装更新的完整 .aip 后, 自动忽略旧于新基线的历史热更包 */
-    if (CompareVerA(ver, YUNLI_BASE_VERSION) < 0) return FALSE;
+    /* 用户安装同版本或更新的完整 .aip 后, 自动忽略不再高于新基线的历史热更包 */
+    if (CompareVerA(ver, YUNLI_BASE_VERSION) <= 0) return FALSE;
 
     wchar_t wver[64];
     if (MultiByteToWideChar(CP_UTF8, 0, ver, -1, wver, 64) <= 0) return FALSE;
@@ -384,7 +384,7 @@ static void RollbackHotVersion(void)
     if (ReadTrimmedFileA(prevFile, prevVer, sizeof(prevVer)) &&
         SafeVersionA(prevVer) &&
         strcmp(prevVer, curVer) != 0 &&
-        CompareVerA(prevVer, YUNLI_BASE_VERSION) >= 0) {
+        CompareVerA(prevVer, YUNLI_BASE_VERSION) > 0) {
         wchar_t wprev[64], checkExe[MAX_PATH];
         if (MultiByteToWideChar(CP_UTF8, 0, prevVer, -1, wprev, 64) > 0) {
             _snwprintf(checkExe, MAX_PATH, L"%s\\%s\\%s", hotRoot, wprev, PAYLOAD_EXE);

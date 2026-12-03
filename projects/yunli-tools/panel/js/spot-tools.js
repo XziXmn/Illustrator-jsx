@@ -65,7 +65,6 @@
   var batchMaskBusy = false;
   var spotSelectBusy = false;
   var selTimer = null;
-  var bmTolTimer = null;
   var ignoreSelUntil = 0;
 
   $("split-refresh").addEventListener("click", refreshSplit);
@@ -102,95 +101,344 @@
   });
 
   // ---- 1.5 批量蒙版 ----
-  function readBmTol() {
-    var raw = String($("bm-tol").value).replace(/^\s+|\s+$/g, "");
-    if (raw === "" || raw === "-") return 0;
-    var n = Number(raw);
-    return isFinite(n) ? n : NaN;
+  var bmModes = ["diecut", "artboard", "object"];
+  var bmMode = "diecut";
+  var bmReqSeq = 0;
+  var bmInputTimer = null;
+  var bmMetaIds = { diecut: "bm-meta", artboard: "bm-ab-meta", object: "bm-obj-meta" };
+  var bmRun = $("bm-run");
+  var bmSize = {
+    artboard: { baseKey: "", base: null, custom: {} },
+    object: { baseKey: "", base: null, custom: {} }
+  };
+  var bmDimensions = {
+    w: ["widthMm", "uniformWidth"],
+    h: ["heightMm", "uniformHeight"],
+    d: ["diameterMm", "uniformDiameter"]
+  };
+
+  function bmPrefix(mode) { return mode === "artboard" ? "bm-ab-" : "bm-obj-"; }
+
+  function fmtMm(value) {
+    return Number.isFinite(value) ? String(Math.round(Math.max(0, value) * 100) / 100) : "";
   }
 
-  function refreshBatchMask() {
-    var tol = readBmTol();
-    if (!isFinite(tol) || tol < -50 || tol > 50) {
-      $("bm-run").disabled = true;
-      setStatus("bm-status", "容差必须在 -50 到 50 mm 之间。", "err");
-      return Promise.resolve();
-    }
-    setStatus("bm-status", "正在读取选区…", "");
-    $("bm-run").disabled = true;
-    return YunLiTool.request("batchMaskInspect", {
-      detectMode: $("bm-detect").value,
-      toleranceMm: tol
-    }).then(function (data) {
-      var dc = data.dieCutCount || 0;
-      var cc = data.contentCount || 0;
-      var mc = data.matchedDieCuts || 0;
-      var sc = data.sharedContents || 0;
-      var modeLabel = data.usedMode === "top" ? "顶层对象" : "无填充路径";
-      if (dc > 0 && cc > 0) {
-        var extra = sc > 0 ? (" · 跨刀线自动复制 " + sc + " 个") : "";
-        $("bm-meta").textContent = "刀线 " + dc + " 条（" + modeLabel + "） · 内容 " + cc + " 个" + extra;
-        if (mc > 0) {
-          var actionTip = $("bm-center").checked ? "，将居中对齐下方对象并建蒙版。" : "，可直接原位建蒙版。";
-          setStatus("bm-status", "已匹配 " + mc + " / " + dc + " 条刀线" + actionTip, "ok");
-          $("bm-run").disabled = false;
-        } else {
-          setStatus("bm-status", "刀线与内容边界无重叠，可调整容差或检查选区。", "err");
-        }
-      } else if (dc === 0 && cc === 0) {
-        $("bm-meta").textContent = "当前选区：刀线 0 条，内容对象 0 个。";
-        setStatus("bm-status", "请同时选中刀线和要蒙版的对象（选中后自动识别）。", "");
-      } else if (dc === 0) {
-        $("bm-meta").textContent = "已选 " + cc + " 个对象，未识别到闭合刀线。";
-        setStatus("bm-status", "未找到闭合刀线，请一并选中刀线或切换「刀线」识别方式。", "err");
-      } else {
-        $("bm-meta").textContent = "已选 " + dc + " 条刀线，缺少被蒙版的内容对象。";
-        setStatus("bm-status", "请同时选中刀线和下方需要被蒙版的内容对象。", "err");
+  function syncAutoSizeControls(mode) {
+    var prefix = bmPrefix(mode);
+    var circle = $(prefix + "shape").dataset.value === "circle";
+    $(prefix + "size-label").textContent = circle ? "蒙版直径" : "蒙版尺寸";
+    $(prefix + "size-rect").hidden = circle;
+    $(prefix + "d").hidden = !circle;
+  }
+
+  function applyAutoMaskSize(mode, data, resetCustom) {
+    var state = bmSize[mode];
+    var key = [data.baseCount, data.widthMm, data.heightMm, data.diameterMm,
+      data.uniformWidth, data.uniformHeight, data.uniformDiameter].join("|");
+    var changed = Boolean(state.baseKey && state.baseKey !== key);
+    if (resetCustom || changed) state.custom = {};
+    state.baseKey = key;
+    state.base = data;
+    var prefix = bmPrefix(mode);
+    var margin = readBmNumber(prefix + "margin");
+    if (!isFinite(margin) || margin < -500 || margin > 500) margin = 0;
+    Object.keys(bmDimensions).forEach(function (axis) {
+      var input = $(prefix + axis);
+      var dimension = bmDimensions[axis];
+      var mixed = data.baseCount > 0 && !data[dimension[1]];
+      input.placeholder = mixed ? "多值" : "—";
+      if (state.custom[axis] === undefined && (resetCustom || changed || document.activeElement !== input)) {
+        input.value = data.baseCount > 0 && !mixed ? fmtMm(data[dimension[0]] + 2 * margin) : "";
       }
-    }).catch(function (e) {
-      $("bm-meta").textContent = "无法读取选区。";
-      setStatus("bm-status", e.message, "err");
+    });
+    return changed;
+  }
+
+  function bindSegmented(container, onChange) {
+    var buttons = Array.from(container.querySelectorAll(".seg-btn"));
+    function select(button, focus) {
+      if (focus) button.focus();
+      if (container.dataset.value === button.dataset.value) return;
+      container.dataset.value = button.dataset.value;
+      buttons.forEach(function (item) {
+        item.setAttribute("aria-checked", String(item === button));
+        item.tabIndex = item === button ? 0 : -1;
+      });
+      onChange();
+    }
+    container.addEventListener("click", function (event) {
+      var button = event.target.closest(".seg-btn");
+      if (button) select(button, false);
+    });
+    container.addEventListener("keydown", function (event) {
+      var offset = { ArrowLeft: -1, ArrowUp: -1, ArrowRight: 1, ArrowDown: 1 }[event.key];
+      var index = buttons.indexOf(event.target);
+      if (!offset || index < 0) return;
+      event.preventDefault();
+      select(buttons[(index + offset + buttons.length) % buttons.length], true);
     });
   }
 
-  $("bm-refresh").addEventListener("click", refreshBatchMask);
-  $("bm-detect").addEventListener("change", refreshBatchMask);
-  $("bm-center").addEventListener("change", refreshBatchMask);
-  $("bm-tol").addEventListener("input", function () {
-    if (bmTolTimer) clearTimeout(bmTolTimer);
-    bmTolTimer = setTimeout(function () {
-      bmTolTimer = null;
-      if (YunLiUI.route() === "batchmask" && !batchMaskBusy) refreshBatchMask();
-    }, 260);
-  });
+  function setBatchMaskMode(mode, focus) {
+    if (focus) $("bm-tab-" + mode).focus();
+    if (bmMode === mode) return;
+    bmMode = mode;
+    bmModes.forEach(function (name) {
+      var tab = $("bm-tab-" + name);
+      tab.setAttribute("aria-selected", String(name === mode));
+      tab.tabIndex = name === mode ? 0 : -1;
+      $("bm-panel-" + name).hidden = name !== mode;
+    });
+    $("bm-foot-hint").textContent = mode === "diecut"
+      ? "按刀线建立剪切蒙版" : "单位：毫米，可 Ctrl+Z 撤回";
+    refreshBatchMask();
+  }
 
-  $("bm-run").addEventListener("click", function () {
-    if (this.disabled) return;
-    var tol = readBmTol();
-    if (!isFinite(tol) || tol < -50 || tol > 50) {
-      setStatus("bm-status", "容差必须在 -50 到 50 mm 之间。", "err");
+  function syncArtboardControls() {
+    var selectedOnly = $("bm-ab-target").value === "selected";
+    $("bm-ab-keep-layer").disabled = selectedOnly;
+    $("bm-ab-keep-wrap").classList.toggle("is-disabled", selectedOnly);
+  }
+
+  function readBmNumber(id) {
+    var raw = $(id).value.trim();
+    return raw === "" || raw === "-" ? 0 : Number(raw);
+  }
+
+  function parseCustomSizeMm(raw) {
+    var n = Number(raw);
+    if (!isFinite(n) || n < 0.1 || n > 50000) throw Error("蒙版尺寸必须在 0.1 到 50000 mm 之间。");
+    return n;
+  }
+
+  function readBatchMaskPayload(mode) {
+    if (mode === "diecut") {
+      var tol = readBmNumber("bm-tol");
+      if (!isFinite(tol) || tol < -50 || tol > 50) throw Error("容差必须在 -50 到 50 mm 之间。");
+      return { detectMode: $("bm-detect").value, toleranceMm: tol };
+    }
+    var board = mode === "artboard";
+    var prefix = bmPrefix(mode);
+    var margin = readBmNumber(prefix + "margin");
+    if (!isFinite(margin) || margin < -500 || margin > 500) throw Error("边距必须在 -500 到 500 mm 之间。");
+    var shape = $(prefix + "shape").dataset.value;
+    var payload = { mode: mode, shape: shape, marginMm: margin };
+    if (board) {
+      payload.artboardScope = $("bm-ab-scope").value;
+      payload.targetScope = $("bm-ab-target").value;
+      payload.keepLayers = !$("bm-ab-keep-layer").disabled && $("bm-ab-keep-layer").checked;
+    } else {
+      payload.groupMode = $("bm-obj-group").value;
+    }
+    var custom = bmSize[mode].custom;
+    if (shape === "circle") {
+      if (custom.d !== undefined) payload.widthMm = payload.heightMm = parseCustomSizeMm(custom.d);
+    } else {
+      if (custom.w !== undefined) payload.widthMm = parseCustomSizeMm(custom.w);
+      if (custom.h !== undefined) payload.heightMm = parseCustomSizeMm(custom.h);
+    }
+    return payload;
+  }
+
+  function showDiecutMaskInspect(data) {
+    var dc = data.dieCutCount || 0;
+    var cc = data.contentCount || 0;
+    var mc = data.matchedDieCuts || 0;
+    var sc = data.sharedContents || 0;
+    var modeLabel = data.usedMode === "top" ? "顶层对象" : "无填充路径";
+    if (dc > 0 && cc > 0) {
+      var extra = sc > 0 ? (" · 跨刀线自动复制 " + sc + " 个") : "";
+      $("bm-meta").textContent = "刀线 " + dc + " 条（" + modeLabel + "） · 内容 " + cc + " 个" + extra;
+      if (mc > 0) {
+        var actionTip = $("bm-center").checked ? "，将居中对齐下方对象并建蒙版。" : "，可直接原位建蒙版。";
+        setStatus("bm-status", "已匹配 " + mc + " / " + dc + " 条刀线" + actionTip, "ok");
+        bmRun.disabled = false;
+      } else {
+        setStatus("bm-status", "刀线与内容边界无重叠，可调整容差或检查选区。", "err");
+      }
+    } else if (dc === 0 && cc === 0) {
+      $("bm-meta").textContent = "当前选区：刀线 0 条，内容对象 0 个。";
+      setStatus("bm-status", "请同时选中刀线和要蒙版的对象（选中后自动识别）。", "");
+    } else if (dc === 0) {
+      $("bm-meta").textContent = "已选 " + cc + " 个对象，未识别到闭合刀线。";
+      setStatus("bm-status", "未找到闭合刀线，请一并选中刀线或切换「刀线」识别方式。", "err");
+    } else {
+      $("bm-meta").textContent = "已选 " + dc + " 条刀线，缺少被蒙版的内容对象。";
+      setStatus("bm-status", "请同时选中刀线和下方需要被蒙版的内容对象。", "err");
+    }
+  }
+
+  function showAutoMaskInspect(options, data, resetSize) {
+    var usingCustom = options.widthMm !== undefined || options.heightMm !== undefined;
+    var changed = applyAutoMaskSize(options.mode, data, resetSize);
+    if (changed && usingCustom) return refreshBatchMask(false);
+    var customText = usingCustom ? " · 自定义尺寸" : "";
+    var invalid;
+    var status;
+    if (options.mode === "artboard") {
+      invalid = data.invalidBounds || 0;
+      var boardName = data.activeName || ("画板 " + (data.activeIndex + 1));
+      var scope = options.artboardScope === "all" ? "共 " + data.artboardCount + " 个画板"
+        : "当前画板「" + boardName + "」（" + data.activeWidthMm + " × " + data.activeHeightMm + " mm）";
+      $("bm-ab-meta").textContent = scope + " · 匹配 " + data.matchedArtboards + " 个画板 / " + data.matchedItems + " 次对象" +
+        (options.keepLayers && data.layerCount ? " · 涉及 " + data.layerCount + " 个图层" : "") +
+        (invalid ? " · " + invalid + " 个画板无有效范围" : "") +
+        (options.artboardScope === "all" && data.baseCount > 1 && (!data.uniformWidth || !data.uniformHeight) ? " · 尺寸不一" : "") + customText;
+      if (invalid && !data.targetArtboards) return setStatus("bm-status", usingCustom
+        ? "当前尺寸或边距下没有可用的画板范围。" : "边距调整后没有可用的画板范围。", "err");
+      if (options.targetScope === "selected" && !data.selectedCount) return setStatus("bm-status", "请先选中要蒙版的对象。", "");
+      if (!data.matchedItems) return setStatus("bm-status", "画板范围内没有可蒙版的对象。", "");
+      status = "将处理 " + data.matchedArtboards + " 个画板" + (options.keepLayers ? "，按原图层分别建组。" : "，每个画板合并建组。");
+    } else {
+      invalid = data.invalidCount || 0;
+      var sizeText = "";
+      if (data.baseCount > 0) {
+        if (options.shape === "circle" && data.uniformDiameter) sizeText = " · 直径 " + fmtMm(data.diameterMm);
+        else if (options.shape !== "circle" && data.uniformWidth && data.uniformHeight) {
+          sizeText = " · " + fmtMm(data.widthMm) + " × " + fmtMm(data.heightMm);
+        } else sizeText = " · 尺寸不一";
+      }
+      $("bm-obj-meta").textContent = "已选 " + data.selectedCount + " 个对象 · 可处理 " + data.validCount + " 个" +
+        (invalid ? " · 跳过 " + invalid + " 个" : "") + sizeText + customText;
+      if (!data.selectedCount) return setStatus("bm-status", "请先选中要蒙版的对象。", "");
+      if (!data.validCount) return setStatus("bm-status", "没有可用的蒙版范围，请检查边距和对象尺寸。", "err");
+      status = options.groupMode === "combined" ? "将按联合边界建立一个蒙版。" : "将为每个有效对象分别建立蒙版。";
+    }
+    setStatus("bm-status", status, "ok");
+    bmRun.disabled = false;
+  }
+
+  function refreshBatchMask(resetSize) {
+    if (batchMaskBusy) return;
+    clearTimeout(bmInputTimer);
+    var seq = ++bmReqSeq;
+    var mode = bmMode;
+    var state = bmSize[mode];
+    if (resetSize && state) applyAutoMaskSize(mode, state.base || {}, true);
+    var options;
+    bmRun.disabled = true;
+    try { options = readBatchMaskPayload(mode); } catch (error) {
+      setStatus("bm-status", error.message, "err");
       return;
     }
-    var btn = this;
-    btn.disabled = true;
+    setStatus("bm-status", mode === "artboard" ? "正在读取画板范围…" : "正在读取选区…", "");
+    return YunLiTool.request(mode === "diecut" ? "batchMaskInspect" : "batchMaskAutoInspect", options).then(function (data) {
+      if (seq !== bmReqSeq || mode !== bmMode) return;
+      if (mode === "diecut") showDiecutMaskInspect(data);
+      else showAutoMaskInspect(options, data, resetSize);
+    }).catch(function (error) {
+      if (seq !== bmReqSeq || mode !== bmMode) return;
+      $(bmMetaIds[mode]).textContent = mode === "artboard" ? "无法读取画板信息。" : "无法读取选区。";
+      setStatus("bm-status", error.message, "err");
+    });
+  }
+
+  bmModes.forEach(function (mode, index) {
+    var tab = $("bm-tab-" + mode);
+    tab.addEventListener("click", function () { setBatchMaskMode(mode, false); });
+    tab.addEventListener("keydown", function (event) {
+      var last = bmModes.length - 1;
+      var next = { ArrowLeft: index === 0 ? last : index - 1,
+        ArrowRight: index === last ? 0 : index + 1, Home: 0, End: last }[event.key];
+      if (next === undefined) return;
+      event.preventDefault();
+      setBatchMaskMode(bmModes[next], true);
+    });
+  });
+  function scheduleBatchMaskInspect() {
+    clearTimeout(bmInputTimer);
+    ++bmReqSeq;
+    bmRun.disabled = true;
+    bmInputTimer = setTimeout(function () {
+      if (YunLiUI.route() === "batchmask") refreshBatchMask(false);
+    }, 260);
+  }
+
+  Object.keys(bmSize).forEach(function (mode) {
+    var prefix = bmPrefix(mode);
+    var state = bmSize[mode];
+    syncAutoSizeControls(mode);
+    bindSegmented($(prefix + "shape"), function () {
+      syncAutoSizeControls(mode);
+      if (state.base) applyAutoMaskSize(mode, state.base, false);
+      refreshBatchMask(false);
+    });
+    $(prefix + "margin").addEventListener("input", function () {
+      state.custom = {};
+      if (state.base) applyAutoMaskSize(mode, state.base, true);
+      scheduleBatchMaskInspect();
+    });
+    Object.keys(bmDimensions).forEach(function (axis) {
+      var input = $(prefix + axis);
+      input.addEventListener("input", function () {
+        var raw = input.value.trim();
+        if (raw && readBmNumber(prefix + "margin") !== 0) {
+          if (axis !== "d") {
+            var other = axis === "w" ? "h" : "w";
+            var sibling = $(prefix + other).value.trim();
+            if (state.custom[other] === undefined && Number(sibling) >= 0.1 && Number(sibling) <= 50000) {
+              state.custom[other] = sibling;
+            }
+          }
+          $(prefix + "margin").value = "0";
+        }
+        if (raw) state.custom[axis] = raw;
+        else delete state.custom[axis];
+        if (state.base) applyAutoMaskSize(mode, state.base, false);
+        scheduleBatchMaskInspect();
+      });
+      input.addEventListener("blur", function () {
+        if (state.custom[axis] === undefined && state.base) applyAutoMaskSize(mode, state.base, false);
+      });
+    });
+  });
+  var bmResetControls = ["bm-refresh", "bm-ab-scope", "bm-ab-target", "bm-obj-group"];
+  bmResetControls.concat(["bm-detect", "bm-center", "bm-ab-keep-layer"]).forEach(function (id) {
+    $(id).addEventListener(id === "bm-refresh" ? "click" : "change", function () {
+      if (id === "bm-ab-target") syncArtboardControls();
+      refreshBatchMask(bmResetControls.indexOf(id) !== -1);
+    });
+  });
+  syncArtboardControls();
+  $("bm-tol").addEventListener("input", scheduleBatchMaskInspect);
+
+  bmRun.addEventListener("click", function () {
+    if (bmRun.disabled || batchMaskBusy) return;
+    var mode = bmMode;
+    var diecut = mode === "diecut";
+    var options;
+    try { options = readBatchMaskPayload(mode); } catch (error) {
+      setStatus("bm-status", error.message, "err");
+      return;
+    }
+    if (diecut) {
+      options.skipEmpty = $("bm-skip").checked;
+      options.centerAlign = $("bm-center").checked;
+    }
+    clearTimeout(bmInputTimer);
+    ++bmReqSeq;
+    bmRun.disabled = true;
     batchMaskBusy = true;
-    setStatus("bm-status", "正在批量建立剪切蒙版…", "");
-    YunLiTool.request("batchMaskRun", {
-      detectMode: $("bm-detect").value,
-      toleranceMm: tol,
-      skipEmpty: $("bm-skip").checked,
-      centerAlign: $("bm-center").checked
-    }).then(function (data) {
+    setStatus("bm-status", diecut ? "正在批量建立剪切蒙版…" : "正在自动生成剪切蒙版…", "");
+    YunLiTool.request(diecut ? "batchMaskRun" : "batchMaskAutoRun", options).then(function (data) {
       ignoreSelUntil = Date.now() + 900;
-      var skipText = data.skipped > 0 ? ("，跳过 " + data.skipped + " 条空刀线") : "";
-      var dupText = data.duplicated > 0 ? ("，跨刀线复制 " + data.duplicated + " 个") : "";
-      var alignText = data.aligned > 0 ? ("，已居中 " + data.aligned + " 组") : "";
-      var sec = data.elapsedMs ? ("（" + (data.elapsedMs / 1000).toFixed(2) + "s）") : "";
-      setStatus("bm-status", "已完成：建立 " + data.count + " 个剪切蒙版" + alignText + skipText + dupText + sec, "ok");
-      $("bm-meta").textContent = "共处理刀线 " + data.dieCutCount + " 条 · 归入对象 " + (data.maskedItems || 0) + " 次（支持 Ctrl+Z 撤销）";
-    }).catch(function (e) {
-      setStatus("bm-status", e.message, "err");
-    }).then(function () { batchMaskBusy = false; btn.disabled = false; });
+      if (mode !== bmMode) return;
+      var skippedLabel = diecut ? "条空刀线" : mode === "artboard" ? "个空画板" : "个无有效范围的对象";
+      var skipText = data.skipped > 0 ? "，跳过 " + data.skipped + " " + skippedLabel : "";
+      var dupText = data.duplicated > 0 ? "，跨" + (diecut ? "刀线" : "画板") + "复制 " + data.duplicated + " 个" : "";
+      var alignText = data.aligned > 0 ? "，已居中 " + data.aligned + " 组" : "";
+      var sec = data.elapsedMs ? "（" + (data.elapsedMs / 1000).toFixed(2) + "s）" : "";
+      var shape = diecut ? "" : ({ rect: "矩形", circle: "正圆", ellipse: "椭圆" }[data.shape] || "");
+      setStatus("bm-status", "已完成：建立 " + data.count + " 个" + shape + "剪切蒙版" + alignText + skipText + dupText + sec, "ok");
+      var scope = diecut ? "共处理刀线 " + data.dieCutCount + " 条 · " : mode === "artboard" ? "共处理 " + data.artboardCount + " 个画板 · " : "";
+      $(bmMetaIds[mode]).textContent = scope + "归入对象 " + (data.maskedItems || 0) + " 次（可 Ctrl+Z 撤回）";
+    }).catch(function (error) {
+      if (mode === bmMode) setStatus("bm-status", error.message, "err");
+    }).finally(function () {
+      batchMaskBusy = false;
+      if (mode !== bmMode) refreshBatchMask();
+      else bmRun.disabled = false;
+    });
   });
 
   // ---- 2. 专色选择 ----
@@ -313,6 +561,201 @@
     }).then(function () { spotSelectBusy = false; btn.disabled = false; });
   });
 
+  var imposePlacement = $("im-placement");
+  var imposeButtons = Array.from(imposePlacement.querySelectorAll(".seg-btn"));
+  var imposeModes = ["layer", "object"];
+  var imposeMode = "layer";
+  var imposeSelected = { dieLayerId: "", itemLayerId: "" };
+  var imposeState = {};
+  var imposeBusy = false;
+  var imposeReqSeq = 0;
+  $("im-refresh").appendChild(YunLiUI.icon("refresh"));
+
+  function setImposePlacement(button, focus) {
+    imposePlacement.dataset.value = button.dataset.value;
+    imposeButtons.forEach(function (item) {
+      var selected = item === button;
+      item.setAttribute("aria-checked", String(selected));
+      item.tabIndex = selected ? 0 : -1;
+    });
+    if (focus) button.focus();
+  }
+  imposePlacement.addEventListener("click", function (event) {
+    var button = event.target.closest(".seg-btn");
+    if (button) setImposePlacement(button, false);
+  });
+  imposePlacement.addEventListener("keydown", function (event) {
+    var index = imposeButtons.indexOf(event.target);
+    if (index < 0 || ["ArrowLeft", "ArrowRight", "ArrowUp", "ArrowDown"].indexOf(event.key) < 0) return;
+    event.preventDefault();
+    setImposePlacement(imposeButtons[1 - index], true);
+  });
+
+  function setImposeMode(mode, focus) {
+    if (imposeBusy || mode === imposeMode) return;
+    imposeMode = mode;
+    imposeState = {};
+    imposeModes.forEach(function (value) {
+      var selected = value === mode;
+      var tab = $("im-tab-" + value);
+      tab.setAttribute("aria-selected", String(selected));
+      tab.tabIndex = selected ? 0 : -1;
+      $("im-panel-" + value).hidden = !selected;
+    });
+    var pending = requestImpose("imposeStatus");
+    if (focus) pending.then(function () {
+      if (imposeMode === mode && YunLiUI.route() === "impose" &&
+          document.activeElement === document.body) $("im-tab-" + mode).focus();
+    });
+  }
+
+  imposeModes.forEach(function (mode, index) {
+    var tab = $("im-tab-" + mode);
+    tab.addEventListener("click", function () { setImposeMode(mode, false); });
+    tab.addEventListener("keydown", function (event) {
+      var next = { ArrowLeft: 1 - index, ArrowRight: 1 - index, Home: 0, End: 1 }[event.key];
+      if (next === undefined) return;
+      event.preventDefault();
+      setImposeMode(imposeModes[next], true);
+    });
+  });
+
+  function fillImposeLayers(select, selectedId, forItems) {
+    var layers = imposeState.layers || [];
+    select.textContent = "";
+    select.title = "";
+    if (!layers.length) select.add(new Option("无可用图层", ""));
+    layers.forEach(function (layer) {
+      var prefix = layer.depth ? "　".repeat(layer.depth - 1) + "↳ " : "";
+      var state = !layer.visible ? "（隐藏）" : forItems && layer.isTemplate ? "（模板）" :
+        !layer.editable ? "（锁定）" : "";
+      select.add(new Option(prefix + layer.name + state, layer.id));
+      if (selectedId === layer.id) select.title = layer.name;
+    });
+    select.value = selectedId;
+  }
+
+  function imposeIssue() {
+    var layers = imposeState.layers || [];
+    if (!layers.length) return { text: "当前文档没有可用图层。", tone: "err" };
+    if (imposeMode === "object") {
+      var dieCount = imposeState.dieCount;
+      var itemCount = imposeState.itemCount;
+      if (!dieCount && !itemCount) return { text: "请先在画布中分别选中刀线和图稿，点击下方按钮设置。", tone: "" };
+      if (!dieCount) return { text: "已设拼版对象 " + itemCount + " 个，请选中刀线并点击「设为刀线格位」。", tone: "" };
+      if (!itemCount) return { text: "已设刀线 " + dieCount + " 格，请选中图稿并点击「设为拼版对象」。", tone: "" };
+      return null;
+    }
+    var text = "";
+    if (layers.length < 2) text = "至少需要两个图层，单图层文档请切到「按对象」。";
+    else if (imposeState.sameLayer) text = "刀线和拼版对象请选择不同的图层。";
+    else if (imposeState.dieHidden) text = "刀线图层已隐藏，请换一层或显示该图层。";
+    else if (imposeState.itemHidden) text = "对象图层已隐藏，请换一层或显示该图层。";
+    else if (imposeState.itemTemplate) text = "模板图层不能作为对象图层。";
+    else if (imposeState.itemLocked) text = "对象图层已锁定，请换一层或解锁该图层。";
+    else if (!imposeState.dieCount) text = "刀线图层没有可用格位。";
+    else if (!imposeState.itemCount) text = "对象图层没有可用的拼版对象。";
+    return text ? { text: text, tone: "err" } : null;
+  }
+
+  function paintImposeState() {
+    var layers = imposeState.layers || [];
+    var dieCount = imposeState.dieCount || 0;
+    var itemCount = imposeState.itemCount || 0;
+    var grid = imposeState.rows && imposeState.cols ? "（约 " + imposeState.rows + " 行 × " + imposeState.cols + " 列）" : "";
+    var summary = "刀线 " + dieCount + " 格" + grid + " · 对象 " + itemCount + " 个";
+    var unavailable = imposeBusy || !layers.length;
+    if (imposeMode === "layer") {
+      var meta = $("im-meta");
+      var hasCounts = layers.length >= 2 && !imposeState.sameLayer;
+      meta.hidden = !hasCounts;
+      meta.previousElementSibling.hidden = !hasCounts;
+      meta.textContent = hasCounts ? summary : "";
+      $("im-die-layer").disabled = unavailable;
+      $("im-item-layer").disabled = unavailable;
+    } else {
+      $("im-obj-meta").textContent = summary;
+      $("im-clear-object").hidden = !dieCount && !itemCount;
+      $("im-clear-object").disabled = unavailable;
+      $("im-pick-dies").disabled = unavailable;
+      $("im-pick-items").disabled = unavailable;
+    }
+    imposeModes.forEach(function (mode) { $("im-tab-" + mode).disabled = imposeBusy; });
+    $("im-refresh").disabled = imposeBusy;
+    $("im-run").disabled = imposeBusy || Boolean(imposeIssue());
+  }
+
+  function applyImposeState(data) {
+    imposeState = data;
+    if (imposeMode === "layer") {
+      if (data.layers) {
+        imposeSelected.dieLayerId = data.dieLayerId || "";
+        imposeSelected.itemLayerId = data.itemLayerId || "";
+      }
+      fillImposeLayers($("im-die-layer"), data.dieLayerId || "", false);
+      fillImposeLayers($("im-item-layer"), data.itemLayerId || "", true);
+    }
+  }
+
+  function requestImpose(action, payload) {
+    if (imposeBusy) return;
+    var seq = ++imposeReqSeq;
+    var running = action === "imposeRun";
+    var source = { sourceMode: imposeMode };
+    if (imposeMode === "layer") Object.assign(source, imposeSelected);
+    imposeBusy = true;
+    paintImposeState();
+    setStatus("im-status", running ? "正在拼版…" : "正在读取拼版来源…", "");
+    return YunLiTool.request(action, Object.assign({}, source, payload)).then(function (data) {
+      if (!running && seq !== imposeReqSeq) return;
+      if (running) {
+        var detail = [];
+        if (data.moved) detail.push("移动 " + data.moved + " 个");
+        if (data.copied) detail.push("复制 " + data.copied + " 个");
+        if (data.emptySlots) detail.push("留空 " + data.emptySlots + " 格");
+        if (data.unusedItems) detail.push("剩余 " + data.unusedItems + " 个对象");
+        var time = typeof data.elapsedMs === "number" ? "（" + (data.elapsedMs / 1000).toFixed(2) + "s）" : "";
+        setStatus("im-status", "已拼 " + data.placed + " 格 · " + detail.join("，") + time, "ok");
+      } else {
+        applyImposeState(data);
+        var issue = imposeIssue();
+        var ready = action === "imposePickDies" ? "已设刀线格位（" + data.dieCount + " 格），可以开始拼版。" :
+          action === "imposePickItems" ? "已设为拼版对象（" + data.itemCount + " 个），可以开始拼版。" : "可以开始拼版。";
+        setStatus("im-status", issue ? issue.text : ready, issue ? issue.tone : "ok");
+      }
+    }).catch(function (error) {
+      if (!running && seq !== imposeReqSeq) return;
+      setStatus("im-status", error.message, "err");
+      if (!running) {
+        if (action === "imposeStatus") applyImposeState({});
+        return;
+      }
+      return YunLiTool.request("imposeStatus", source).then(applyImposeState, function () {
+        applyImposeState({});
+      });
+    }).finally(function () {
+      if (seq !== imposeReqSeq) return;
+      imposeBusy = false;
+      paintImposeState();
+    });
+  }
+
+  $("im-die-layer").addEventListener("change", function () { requestImpose("imposeStatus", { dieLayerId: this.value }); });
+  $("im-item-layer").addEventListener("change", function () { requestImpose("imposeStatus", { itemLayerId: this.value }); });
+  $("im-pick-dies").addEventListener("click", function () { requestImpose("imposePickDies"); });
+  $("im-pick-items").addEventListener("click", function () { requestImpose("imposePickItems"); });
+  $("im-clear-object").addEventListener("click", function () { requestImpose("imposeClearObject"); });
+  $("im-refresh").addEventListener("click", function () { requestImpose("imposeStatus"); });
+  $("im-run").addEventListener("click", function () {
+    requestImpose("imposeRun", {
+      placement: imposePlacement.dataset.value,
+      order: $("im-order").value,
+      fillMode: $("im-fill").value,
+      itemOrder: $("im-item-order").value,
+      rotation: $("im-rotate").value
+    });
+  });
+
   // 监听 Illustrator 选区实时变化：切换选中对象时自动识别，无需手动点刷新
   window.addEventListener("yunli:selectionChanged", function () {
     if (splitBusy || batchMaskBusy || spotSelectBusy || Date.now() < ignoreSelUntil) return;
@@ -334,6 +777,7 @@
       if (name === "split") refreshSplit();
       else if (name === "batchmask") refreshBatchMask();
       else if (name === "spotselect") refreshSpotSelect(true);
+      else if (name === "impose") requestImpose("imposeStatus");
     }
   };
 

@@ -2,6 +2,7 @@
 (function () {
   "use strict";
   var PROCESS_RE = /(白墨|烫金|烫银|金|银|UV|工艺|击凸|压纹|压凹|起鼓|专色|局部|刀线|刀模|模切|激凸|磨砂|逆向|光油|哑油|spot|foil|varnish|uv)/i;
+  var DEFAULT_ANTIALIAS = "优化文字";
   var doc = null;
   var boardSig = "";
   var spotSig = "";
@@ -234,6 +235,7 @@
         var on = this.getAttribute("aria-pressed") !== "true";
         this.setAttribute("aria-pressed", on ? "true" : "false");
         row.classList.toggle("is-carry", on);
+        exportInput.disabled = on;
         if (on) {
           exportInput.checked = false;
           row.classList.remove("is-export");
@@ -281,6 +283,29 @@
     return chosenCarryItems().map(function (item) { return item.index; });
   }
 
+  function layerFormat() {
+    var group = $("ex-layer-format");
+    var selected = group.querySelector('.seg-btn[aria-checked="true"]');
+    return (selected && selected.getAttribute("data-value")) || group.getAttribute("data-value") || "tif";
+  }
+
+  function setLayerFormat(value, moveFocus) {
+    var group = $("ex-layer-format");
+    var buttons = group.querySelectorAll(".seg-btn");
+    var selected = buttons[0];
+    buttons.forEach(function (button) {
+      if (button.getAttribute("data-value") === value) selected = button;
+    });
+    buttons.forEach(function (button) {
+      var active = button === selected;
+      button.setAttribute("aria-checked", active ? "true" : "false");
+      button.tabIndex = active ? 0 : -1;
+    });
+    group.setAttribute("data-value", selected.getAttribute("data-value"));
+    if (moveFocus) selected.focus();
+    syncExportSummary();
+  }
+
   function syncExportSummary() {
     var boards = chosenBoards();
     var boardCount = boards.cmyk.length + boards.gray.length;
@@ -325,7 +350,7 @@
       if (activeExportTab === "boards") {
         hintText = boardCount ? ("已选 " + boardCount + " 个画板") : "LZW 压缩 · TIFF 输出";
       } else {
-        var fmtLabel = ($("ex-layer-format") ? $("ex-layer-format").value : "tif").toUpperCase().replace("TIF", "TIFF");
+        var fmtLabel = layerFormat().toUpperCase().replace("TIF", "TIFF");
         var carryTail = carryCount === 1 ? (" · 常驻：" + carryItems[0].name) : (carryCount > 1 ? (" · 常驻 " + carryCount + " 层") : "");
         hintText = (layerCount ? ("已选 " + layerCount + " 个图层 · " + fmtLabel) : ("图层 · " + fmtLabel + " 输出")) + carryTail;
       }
@@ -439,7 +464,27 @@
   $("ex-refresh").addEventListener("click", function () { window.YunLiPages.enter("export"); });
   $("ex-tab-boards").addEventListener("click", function () { switchExportTab("boards"); });
   $("ex-tab-layers").addEventListener("click", function () { switchExportTab("layers"); });
-  $("ex-layer-format").addEventListener("change", syncExportSummary);
+  var formatGroup = $("ex-layer-format");
+  formatGroup.addEventListener("click", function (ev) {
+    var button = ev.target.closest(".seg-btn");
+    if (button) setLayerFormat(button.getAttribute("data-value"), false);
+  });
+  formatGroup.addEventListener("keydown", function (ev) {
+    var buttons = Array.from(formatGroup.querySelectorAll(".seg-btn"));
+    var index = buttons.indexOf(ev.target);
+    if (index < 0) return;
+    switch (ev.key) {
+      case "ArrowLeft":
+      case "ArrowUp": index = (index + buttons.length - 1) % buttons.length; break;
+      case "ArrowRight":
+      case "ArrowDown": index = (index + 1) % buttons.length; break;
+      case "Home": index = 0; break;
+      case "End": index = buttons.length - 1; break;
+      default: return;
+    }
+    ev.preventDefault();
+    setLayerFormat(buttons[index].getAttribute("data-value"), true);
+  });
   var exportTabList = document.querySelector(".export-modes");
   if (exportTabList) {
     exportTabList.addEventListener("keydown", function (ev) {
@@ -534,11 +579,10 @@
     var cmyk = pickedBoards.cmyk;
     var gray = pickedBoards.gray;
     var boardPpi = $("ex-board-ppi").value;
-    var boardAa = $("ex-board-aa").value;
     var pickedLayers = isBoards ? [] : chosenExportLayers();
     var layerExport = {
-      format: isBoards ? "tif" : $("ex-layer-format").value,
-      antialias: $("ex-layer-aa").value,
+      format: isBoards ? "tif" : layerFormat(),
+      antialias: DEFAULT_ANTIALIAS,
       ppi: $("ex-layer-ppi").value,
       scope: $("ex-layer-scope").value,
       lzw: true,
@@ -563,8 +607,8 @@
       log: $("ex-log").checked,
       carryLayers: carryLayers,
       layerExport: layerExport,
-      cmyk: { lzw: true, ppi: boardPpi, antialias: boardAa, boards: cmyk },
-      gray: { lzw: true, ppi: boardPpi, antialias: boardAa, boards: gray }
+      cmyk: { lzw: true, ppi: boardPpi, antialias: DEFAULT_ANTIALIAS, boards: cmyk },
+      gray: { lzw: true, ppi: boardPpi, antialias: DEFAULT_ANTIALIAS, boards: gray }
     }).then(function (data) {
       var total = (data && data.count) || (cmyk.length + gray.length + pickedLayers.length);
       var carryText = carryLayers.length ? ("，常驻图层 " + carryLayers.length + " 层") : "";

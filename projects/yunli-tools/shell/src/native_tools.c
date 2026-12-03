@@ -46,6 +46,8 @@ typedef void   **AIMdMemoryHandle;
 
 typedef struct { double pad[16]; } AIArtStylePaintDataBuf;
 
+typedef struct { void *fImpl; } AIArtboardProps;
+typedef struct { void *fImpl; } AIArtboardList;
 typedef struct { void *fImpl; } UStr;
 typedef struct { void *fImpl; } AIColorSpaceObj;
 
@@ -293,6 +295,7 @@ enum {
 #define kArtHidden               0x00000004
 #define kArtFullySelected        0x00000008
 #define kArtSelectedTopLevelGroups 0x00000040
+#define kArtPartOfCompound       0x00000800
 #define kArtIsClipMask           0x00001000
 #define kFirstBeforeSecond       1
 #define kFirstAfterSecond        2
@@ -369,7 +372,9 @@ typedef struct {
     AIErr (*GetArtOrder)(AIArtHandle art1, AIArtHandle art2, short *order); /* 20 */
     void *pad21_34[14];                                            /* 21..34 */
     AIErr (*SetArtName)(AIArtHandle art, const UStr *name);        /* 35 */
-    void *pad36_41[6];                                             /* 36..41 */
+    void *pad36;                                                  /* 36 */
+    AIErr (*IsArtLayerGroup)(AIArtHandle art, AIBoolean *isLayerGroup); /* 37 */
+    void *pad38_41[4];                                             /* 38..41 */
     AIErr (*TransferAttributes)(AIArtHandle src, AIArtHandle dst, uint32_t which); /* 42 */
 } AIArtSuiteMin;
 
@@ -461,10 +466,11 @@ typedef struct {
 
 typedef struct {
     AIErr (*CountLayers)(int32_t *count);                          /* 0 */
-    void *GetNthLayer;                                             /* 1 */
+    AIErr (*GetNthLayer)(int32_t index, AILayerHandle *layer);     /* 1 */
     AIErr (*GetCurrentLayer)(AILayerHandle *layer);                /* 2 */
     AIErr (*SetCurrentLayer)(AILayerHandle layer);                 /* 3 */
-    void *pad4_5[2];                                               /* 4..5 */
+    AIErr (*GetFirstLayer)(AILayerHandle *first);                  /* 4 */
+    AIErr (*GetNextLayer)(AILayerHandle layer, AILayerHandle *next);/* 5 */
     AIErr (*InsertLayer)(AILayerHandle layer, int16_t paintOrder, AILayerHandle *newLayer); /* 6 */
     void *DeleteLayer;                                             /* 7 */
     AIErr (*GetLayerTitle)(AILayerHandle layer, UStr *title);       /* 8 */
@@ -475,7 +481,27 @@ typedef struct {
     void *pad14_15[2];                                             /* 14..15 */
     AIErr (*GetLayerEditable)(AILayerHandle layer, AIBoolean *ed); /* 16 */
     AIErr (*SetLayerEditable)(AILayerHandle layer, AIBoolean ed);  /* 17 */
+    void *pad18_28[11];                                            /* 18..28 */
+    AIErr (*GetLayerIsTemplate)(AILayerHandle layer, AIBoolean *isTemplate); /* 29 */
+    void *pad30_33[4];                                             /* 30..33 */
+    AIErr (*GetLayerFirstChild)(AILayerHandle layer, AILayerHandle *child); /* 34 */
 } AILayerSuiteMin;
+
+typedef struct {
+    void *pad0_1[2];
+    AIErr (*Dispose)(AIArtboardProps *props);                     /* 2 */
+    AIErr (*GetPosition)(const AIArtboardProps *props, AIRealRect *bounds); /* 3 */
+    void *pad4_6[3];
+    AIErr (*GetName)(const AIArtboardProps *props, UStr *name);    /* 7 */
+    void *pad8_10[3];
+    AIErr (*GetArtboardList)(AIArtboardList *list);               /* 11 */
+    AIErr (*ReleaseArtboardList)(AIArtboardList *list);           /* 12 */
+    void *pad13_14[2];
+    AIErr (*GetCount)(const AIArtboardList *list, int32_t *count); /* 15 */
+    AIErr (*GetActive)(const AIArtboardList *list, int32_t *index);/* 16 */
+    void *pad17_18[2];
+    AIErr (*GetArtboardProperties)(AIArtboardList *list, int32_t index, AIArtboardProps *props); /* 19 */
+} AIArtboardSuiteMin;
 
 typedef struct {
     AIErr (*GetGroupClipped)(AIArtHandle group, AIBoolean *clipped); /* 0 */
@@ -529,6 +555,7 @@ static struct {
     AIMatchingArtSuiteMin *match;
     AIMdMemorySuiteMin    *mem;
     AILayerSuiteMin       *layer;
+    AIArtboardSuiteMin    *artboard;
     AIGroupSuiteMin       *group;
     AIColorSpaceSuiteMin  *cs;
     AICustomColorSuiteMin *cc;
@@ -547,8 +574,13 @@ YUNLI_NATIVE_API void __cdecl YunLiNativeInit(void *basicSuite, void *pluginSelf
     N.log   = logFn;
 }
 
+static AIDocumentHandle g_imposeDoc = NULL;
+static void ClearImposePicked(void);
+
 YUNLI_NATIVE_API void __cdecl YunLiNativeShutdown(void)
 {
+    g_imposeDoc = NULL;
+    ClearImposePicked();
     memset(&N, 0, sizeof(N));
 }
 
@@ -577,6 +609,7 @@ static int EnsureSuites(void)
     N.match = (AIMatchingArtSuiteMin *)AcquireRange("AI Matching Art Suite", 7, 6);
     N.mem   = (AIMdMemorySuiteMin *)   AcquireRange("AI MdMemory Suite", 3, 3);
     N.layer = (AILayerSuiteMin *)      AcquireRange("AI Layer Suite", 13, 12);
+    N.artboard = (AIArtboardSuiteMin *)AcquireRange("AI Artboard Suite", 9, 1);
     N.group = (AIGroupSuiteMin *)      AcquireRange("AI Group Suite", 5, 4);
     N.cs    = (AIColorSpaceSuiteMin *) AcquireRange("AI Color Space Suite", 7, 5);
     N.cc    = (AICustomColorSuiteMin *)AcquireRange("AI Custom Color Suite", 8, 6);
@@ -2312,31 +2345,35 @@ static int GetArtVisualBounds(AIArtHandle art, AIRealRect *out)
 }
 
 /* 递归平移对象及其渐变、图案、不透明度蒙版(AITransformArtSuite::TransformArt 不深层遍历编组与复合路径) */
-static void TranslateArtRecursive(AIArtHandle art, AIRealMatrix *mat, int inCompound)
+static AIErr TranslateArtRecursive(AIArtHandle art, AIRealMatrix *mat, int inCompound)
 {
-    if (!art || !mat || !N.xform || !N.xform->TransformArt) return;
+    if (!art || !mat || !N.xform || !N.xform->TransformArt) return -1;
     short type = 0;
-    if (N.art->GetArtType(art, &type) != 0) return;
+    AIErr err = N.art->GetArtType(art, &type);
+    if (err) return err;
 
     if (type == kGroupArt || type == kCompoundPathArt) {
         int childInCompound = (type == kCompoundPathArt) ? 1 : inCompound;
         AIArtHandle ch = NULL;
-        if (N.art->GetArtFirstChild(art, &ch) == 0) {
-            while (ch) {
-                AIArtHandle nx = NULL;
-                N.art->GetArtSibling(ch, &nx);
-                TranslateArtRecursive(ch, mat, childInCompound);
-                ch = nx;
-            }
+        AIErr firstErr = N.art->GetArtFirstChild(art, &ch);
+        while (ch) {
+            AIArtHandle nx = NULL;
+            err = N.art->GetArtSibling(ch, &nx);
+            if (err && !firstErr) firstErr = err;
+            err = TranslateArtRecursive(ch, mat, childInCompound);
+            if (err && !firstErr) firstErr = err;
+            ch = nx;
         }
         if (N.artStyle && N.artStyle->TransformObjectArtStyle) {
-            N.artStyle->TransformObjectArtStyle(art, mat, 1.0,
+            err = N.artStyle->TransformObjectArtStyle(art, mat, 1.0,
                 kTransformObjects | kTransformFillGradients | kTransformFillPatterns |
                 kTransformStrokePatterns | kTransformStrokeGradients);
+            if (err && !firstErr) firstErr = err;
         }
-        N.xform->TransformArt(art, mat, 1.0, kTransformLinkedMasks);
-        N.art->SetArtBounds(art);
-        return;
+        err = N.xform->TransformArt(art, mat, 1.0, kTransformLinkedMasks);
+        if (err && !firstErr) firstErr = err;
+        err = N.art->SetArtBounds(art);
+        return firstErr ? firstErr : err;
     }
 
     int canStyleAtParent = (inCompound && N.artStyle && N.artStyle->TransformObjectArtStyle);
@@ -2345,12 +2382,11 @@ static void TranslateArtRecursive(AIArtHandle art, AIRealMatrix *mat, int inComp
         : (kTransformObjects | kTransformFillGradients | kTransformFillPatterns |
            kTransformStrokePatterns | kTransformStrokeGradients | kScaleLines |
            kTransformLinkedMasks | kTransformNotifyPluginGroups);
-    N.xform->TransformArt(art, mat, 1.0, flags);
+    return N.xform->TransformArt(art, mat, 1.0, flags);
 }
 
-static int IsClosedDieCutShape(AIArtHandle art, int requireNoFill)
+static int IsClosedDieCutGeometry(AIArtHandle art, int requireNoFill)
 {
-    if (!art || !IsArtVisibleAndUnlocked(art)) return 0;
     int32_t attr = 0;
     if (N.art->GetArtUserAttr(art, kArtIsClipMask, &attr) == 0 && (attr & kArtIsClipMask)) return 0;
 
@@ -2373,6 +2409,11 @@ static int IsClosedDieCutShape(AIArtHandle art, int requireNoFill)
 
     if (requireNoFill && PathOrCompoundHasFill(art)) return 0;
     return 1;
+}
+
+static int IsClosedDieCutShape(AIArtHandle art, int requireNoFill)
+{
+    return art && IsArtVisibleAndUnlocked(art) && IsClosedDieCutGeometry(art, requireNoFill);
 }
 
 /* 判断编组是否为纯刀线编组(非剪切组, 至少含 1 条刀线且所有非参考线叶子均为闭合刀线) */
@@ -2918,6 +2959,1356 @@ static void HandleBatchMaskRun(const char *reqJson, StrBuf *out)
     ArtVecFree(&contents);
 }
 
+static int IsImposeGuide(AIArtHandle art);
+static int GetArtEffectiveBounds(AIArtHandle art, AIRealRect *out);
+
+typedef struct {
+    int byBoard, allBoards, selectedOnly, keepLayers, combined;
+    char shape[16];
+    double marginPt;
+    int hasWidth, hasHeight;
+    double widthPt, heightPt;
+} AutoMaskOptions;
+
+typedef struct {
+    AIArtHandle art;
+    AILayerHandle layer;
+    AIRealRect bounds;
+    int bounded, uses;
+} AutoMaskItem;
+
+typedef struct {
+    AIRealRect bounds;
+    AILayerHandle layer;
+    int *items;
+    int count, capacity;
+    AIArtHandle group;
+} AutoMaskJob;
+
+typedef struct {
+    AutoMaskItem *items;
+    AutoMaskJob *jobs;
+    int jobCount, jobCapacity;
+    int selectedCount, validCount, invalidBounds;
+    int artboardCount, activeIndex, targetArtboards, matchedArtboards, matchedItems;
+    AIRealRect activeBounds;
+    int baseCount;
+    int uniformWidth, uniformHeight, uniformDiameter;
+    double baseWidthPt, baseHeightPt, baseDiameterPt;
+    char activeName[1024];
+    ArtVec layers;
+} AutoMaskPlan;
+
+static int ReadOptionalSizeMm(const char *req, const char *key, int *hasOut, double *ptOut)
+{
+    const char *p = JsonFindKey(req, key);
+    *hasOut = 0;
+    *ptOut = 0.0;
+    if (!p || strncmp(p, "null", 4) == 0) return 1;
+    char *end = NULL;
+    double mm = strtod(p, &end);
+    if (end == p || !isfinite(mm) || mm < 0.1 || mm > 50000.0) return 0;
+    *hasOut = 1;
+    *ptOut = mm * (72.0 / 25.4);
+    return 1;
+}
+
+static const char *ReadAutoMaskOptions(const char *req, AutoMaskOptions *options)
+{
+    *options = (AutoMaskOptions){0};
+    char mode[16], scope[16], target[16], group[16];
+    if (!JsonGetStr(req, "mode", mode, sizeof(mode)) || !*mode) strcpy(mode, "object");
+    JsonGetStr(req, "shape", options->shape, sizeof(options->shape));
+    if (strcmp(options->shape, "circle") != 0 && strcmp(options->shape, "ellipse") != 0) strcpy(options->shape, "rect");
+    if (!JsonGetStr(req, "artboardScope", scope, sizeof(scope)) || !*scope) strcpy(scope, "all");
+    if (!JsonGetStr(req, "targetScope", target, sizeof(target)) || !*target) strcpy(target, "all");
+    if (!JsonGetStr(req, "groupMode", group, sizeof(group)) || !*group) strcpy(group, "each");
+    double margin = JsonGetNum(req, "marginMm", 0.0);
+    if (!isfinite(margin) || margin < -500.0 || margin > 500.0)
+        return "边距必须在 -500 到 500 mm 之间。";
+    if (!ReadOptionalSizeMm(req, "widthMm", &options->hasWidth, &options->widthPt) ||
+        !ReadOptionalSizeMm(req, "heightMm", &options->hasHeight, &options->heightPt))
+        return "蒙版尺寸必须在 0.1 到 50000 mm 之间。";
+    options->byBoard = strcmp(mode, "artboard") == 0;
+    options->allBoards = strcmp(scope, "all") == 0;
+    options->selectedOnly = strcmp(target, "selected") == 0;
+    options->keepLayers = !options->selectedOnly && JsonGetBool(req, "keepLayers", 1);
+    options->combined = strcmp(group, "combined") == 0;
+    options->marginPt = margin * (72.0 / 25.4);
+    return NULL;
+}
+
+static int ValidMaskBounds(const AIRealRect *r)
+{
+    double w = r->right - r->left, h = r->top - r->bottom;
+    return isfinite(w) && isfinite(h) && w > 0.1 && h > 0.1;
+}
+
+static AIErr CreateShapeMaskPath(AIArtHandle grp, const AIRealRect *rect, const char *shape,
+                                 const AIPathStyle *emptyStyle, AIArtHandle *outPath)
+{
+    if (!ValidMaskBounds(rect)) return -1;
+    AIPathSegment segs[4] = {0};
+    if (strcmp(shape, "circle") == 0 || strcmp(shape, "ellipse") == 0) {
+        double rx = (rect->right - rect->left) * 0.5;
+        double ry = (rect->top - rect->bottom) * 0.5;
+        double cx = rect->left + rx, cy = rect->bottom + ry;
+        if (strcmp(shape, "circle") == 0) rx = ry = fmin(rx, ry);
+        const double k = 0.5522847498307936;
+        double kx = rx * k, ky = ry * k;
+        AIPathSegment smooth[4] = {
+            {{cx, cy + ry}, {cx - kx, cy + ry}, {cx + kx, cy + ry}, 0},
+            {{cx + rx, cy}, {cx + rx, cy + ky}, {cx + rx, cy - ky}, 0},
+            {{cx, cy - ry}, {cx + kx, cy - ry}, {cx - kx, cy - ry}, 0},
+            {{cx - rx, cy}, {cx - rx, cy - ky}, {cx - rx, cy + ky}, 0},
+        };
+        memcpy(segs, smooth, sizeof(segs));
+    } else {
+        double xs[] = {rect->left, rect->right, rect->right, rect->left};
+        double ys[] = {rect->top, rect->top, rect->bottom, rect->bottom};
+        for (int i = 0; i < 4; i++) {
+            segs[i].p.h = segs[i].in.h = segs[i].out.h = xs[i];
+            segs[i].p.v = segs[i].in.v = segs[i].out.v = ys[i];
+            segs[i].corner = 1;
+        }
+    }
+    AIErr err = N.art->NewArt(kPathArt, kPlaceInsideOnTop, grp, outPath);
+    if (err || !*outPath) return err ? err : -1;
+    if (!err) err = N.path->SetPathSegmentCount(*outPath, 4);
+    if (!err) err = N.path->SetPathSegments(*outPath, 0, 4, segs);
+    if (!err) err = N.path->SetPathClosed(*outPath, 1);
+    if (!err) err = N.style->SetPathStyle(*outPath, emptyStyle);
+    if (!err) err = N.group->SetGroupClipped(grp, 1);
+    if (!err) err = N.art->SetArtUserAttr(*outPath, kArtIsClipMask, kArtIsClipMask);
+    if (!err) err = N.art->SetArtBounds(*outPath);
+    if (!err) err = N.art->SetArtBounds(grp);
+    return err;
+}
+
+static int WalkEditableLayers(AILayerHandle layer, ArtVec *arts)
+{
+    while (layer) {
+        AIBoolean visible = 0, editable = 0, isTemplate = 0;
+        if (N.layer->GetLayerVisible(layer, &visible) != 0 ||
+            N.layer->GetLayerEditable(layer, &editable) != 0 ||
+            N.layer->GetLayerIsTemplate(layer, &isTemplate) != 0) return 0;
+        if (visible && editable && !isTemplate) {
+            AIArtHandle root = NULL, art = NULL;
+            if (N.art->GetFirstArtOfLayer(layer, &root) != 0 || !root ||
+                N.art->GetArtFirstChild(root, &art) != 0) return 0;
+            for (; art; ) {
+                AILayerHandle parentLayer = NULL;
+                if (N.art->GetLayerOfArt(art, &parentLayer) != 0) return 0;
+                AIBoolean layerGroup = 0;
+                if (N.art->IsArtLayerGroup(art, &layerGroup) != 0) return 0;
+                if (parentLayer == layer && !layerGroup && IsArtVisibleAndUnlocked(art) && !IsImposeGuide(art) && !ArtVecContains(arts, art)) {
+                    int previous = arts->count;
+                    ArtVecPushUnique(arts, art);
+                    if (arts->count == previous) return 0;
+                }
+                AIArtHandle next = NULL;
+                if (N.art->GetArtSibling(art, &next) != 0) return 0;
+                art = next;
+            }
+            AILayerHandle child = NULL;
+            if (N.layer->GetLayerFirstChild(layer, &child) != 0 || !WalkEditableLayers(child, arts)) return 0;
+        }
+        AILayerHandle next = NULL;
+        if (N.layer->GetNextLayer(layer, &next) != 0) return 0;
+        layer = next;
+    }
+    return 1;
+}
+
+static void FreeAutoMaskPlan(AutoMaskPlan *plan)
+{
+    for (int i = 0; i < plan->jobCount; i++) free(plan->jobs[i].items);
+    free(plan->jobs);
+    free(plan->items);
+    ArtVecFree(&plan->layers);
+}
+
+static int AddAutoMaskJob(AutoMaskPlan *plan, const AIRealRect *bounds, AILayerHandle layer)
+{
+    if (plan->jobCount == plan->jobCapacity) {
+        int capacity = plan->jobCapacity ? plan->jobCapacity * 2 : 16;
+        AutoMaskJob *jobs = (AutoMaskJob *)realloc(plan->jobs, (size_t)capacity * sizeof(*jobs));
+        if (!jobs) return -1;
+        plan->jobs = jobs;
+        plan->jobCapacity = capacity;
+    }
+    int index = plan->jobCount++;
+    AutoMaskJob *job = &plan->jobs[index];
+    memset(job, 0, sizeof(*job));
+    job->bounds = *bounds;
+    job->layer = layer;
+    return index;
+}
+
+static int AddAutoMaskItem(AutoMaskPlan *plan, int jobIndex, int itemIndex)
+{
+    if (jobIndex < 0) return 0;
+    AutoMaskJob *job = &plan->jobs[jobIndex];
+    if (job->count == job->capacity) {
+        int capacity = job->capacity ? job->capacity * 2 : 8;
+        int *items = (int *)realloc(job->items, (size_t)capacity * sizeof(*items));
+        if (!items) return 0;
+        job->items = items;
+        job->capacity = capacity;
+    }
+    job->items[job->count++] = itemIndex;
+    AutoMaskItem *item = &plan->items[itemIndex];
+    item->uses++;
+    plan->matchedItems++;
+    ArtVecPushUnique(&plan->layers, item->layer);
+    return 1;
+}
+
+static void RecordAutoMaskBaseSize(AutoMaskPlan *plan, const AIRealRect *src)
+{
+    if (!ValidMaskBounds(src)) return;
+    double width = src->right - src->left, height = src->top - src->bottom;
+    double diameter = fmin(width, height);
+    const double epsPt = 0.05 * (72.0 / 25.4);
+    if (plan->baseCount == 0) {
+        plan->baseWidthPt = width;
+        plan->baseHeightPt = height;
+        plan->baseDiameterPt = diameter;
+        plan->uniformWidth = plan->uniformHeight = plan->uniformDiameter = 1;
+    } else {
+        if (fabs(width - plan->baseWidthPt) > epsPt) plan->uniformWidth = 0;
+        if (fabs(height - plan->baseHeightPt) > epsPt) plan->uniformHeight = 0;
+        if (fabs(diameter - plan->baseDiameterPt) > epsPt) plan->uniformDiameter = 0;
+    }
+    plan->baseCount++;
+}
+
+static AIRealRect ApplyAutoMaskBounds(const AIRealRect *src, const AutoMaskOptions *options)
+{
+    AIRealRect bounds = ExpandRectByPt(src, options->marginPt);
+    double cx = (src->left + src->right) * 0.5, cy = (src->bottom + src->top) * 0.5;
+    if (options->hasWidth) {
+        double half = options->widthPt * 0.5;
+        bounds.left = cx - half;
+        bounds.right = cx + half;
+    }
+    if (options->hasHeight) {
+        double half = options->heightPt * 0.5;
+        bounds.bottom = cy - half;
+        bounds.top = cy + half;
+    }
+    return bounds;
+}
+
+static int PlanArtboardMask(AutoMaskPlan *plan, const AutoMaskOptions *options, AIRealRect bounds, int count)
+{
+    RecordAutoMaskBaseSize(plan, &bounds);
+    bounds = ApplyAutoMaskBounds(&bounds, options);
+    if (!ValidMaskBounds(&bounds)) {
+        plan->invalidBounds++;
+        return 1;
+    }
+    plan->targetArtboards++;
+    int start = plan->jobCount;
+    for (int i = 0; i < count; i++) {
+        AutoMaskItem *item = &plan->items[i];
+        if (!item->bounded || !RectsIntersect(&item->bounds, &bounds)) continue;
+        AILayerHandle layer = options->keepLayers ? item->layer : NULL;
+        int job = start;
+        while (job < plan->jobCount && plan->jobs[job].layer != layer) job++;
+        if (job == plan->jobCount) job = AddAutoMaskJob(plan, &bounds, layer);
+        if (!AddAutoMaskItem(plan, job, i)) return 0;
+    }
+    if (plan->jobCount > start) plan->matchedArtboards++;
+    return 1;
+}
+
+static const char *PlanArtboardMasks(AutoMaskPlan *plan, const AutoMaskOptions *options, int count)
+{
+    if (!N.artboard) return "当前 Illustrator 版本不支持原生画板蒙版。";
+    AIArtboardList list = {0};
+    AIErr err = N.artboard->GetArtboardList(&list);
+    if (!err) err = N.artboard->GetCount(&list, &plan->artboardCount);
+    if (!err) err = N.artboard->GetActive(&list, &plan->activeIndex);
+    if (!err && (plan->activeIndex < 0 || plan->activeIndex >= plan->artboardCount)) err = -1;
+    int first = options->allBoards ? 0 : plan->activeIndex;
+    int end = options->allBoards ? plan->artboardCount : first + 1;
+    int haveMemory = 1;
+    for (int i = first; !err && haveMemory && i < end; i++) {
+        AIArtboardProps props = {0};
+        AIRealRect bounds = {0};
+        err = N.artboard->GetArtboardProperties(&list, i, &props);
+        if (!err) err = N.artboard->GetPosition(&props, &bounds);
+        if (!err && i == plan->activeIndex) {
+            plan->activeBounds = bounds;
+            UStr name = {0};
+            if (Utf8ToUStr("", &name) && N.artboard->GetName(&props, &name) == 0) {
+                UStrToUtf8(&name, plan->activeName, sizeof(plan->activeName));
+            }
+            if (name.fImpl) N.ustr->Destroy(&name);
+        }
+        if (props.fImpl) N.artboard->Dispose(&props);
+        if (!err) haveMemory = PlanArtboardMask(plan, options, bounds, count);
+    }
+    if (list.fImpl) N.artboard->ReleaseArtboardList(&list);
+    if (err) return "无法读取画板范围。";
+    return haveMemory ? NULL : "内存不足。";
+}
+
+static int PlanObjectMasks(AutoMaskPlan *plan, const AutoMaskOptions *options, int count)
+{
+    AIRealRect combined = {0};
+    int job = -1;
+    if (options->combined) {
+        int haveBounds = 0;
+        for (int i = 0; i < count; i++) {
+            AutoMaskItem *item = &plan->items[i];
+            if (!item->bounded) continue;
+            if (!haveBounds) combined = item->bounds;
+            else {
+                combined.left = fmin(combined.left, item->bounds.left);
+                combined.top = fmax(combined.top, item->bounds.top);
+                combined.right = fmax(combined.right, item->bounds.right);
+                combined.bottom = fmin(combined.bottom, item->bounds.bottom);
+            }
+            haveBounds = 1;
+        }
+        if (haveBounds) RecordAutoMaskBaseSize(plan, &combined);
+        combined = ApplyAutoMaskBounds(&combined, options);
+        if (!haveBounds || !ValidMaskBounds(&combined)) {
+            plan->invalidBounds = count;
+            return 1;
+        }
+        job = AddAutoMaskJob(plan, &combined, NULL);
+    }
+    for (int i = 0; i < count; i++) {
+        AutoMaskItem *item = &plan->items[i];
+        if (!item->bounded) {
+            plan->invalidBounds++;
+            continue;
+        }
+        if (!options->combined) {
+            RecordAutoMaskBaseSize(plan, &item->bounds);
+            AIRealRect bounds = ApplyAutoMaskBounds(&item->bounds, options);
+            if (!ValidMaskBounds(&bounds)) {
+                plan->invalidBounds++;
+                continue;
+            }
+            job = AddAutoMaskJob(plan, &bounds, item->layer);
+        }
+        if (!AddAutoMaskItem(plan, job, i)) return 0;
+        plan->validCount++;
+    }
+    return 1;
+}
+
+static const char *BuildAutoMaskPlan(AutoMaskPlan *plan, const AutoMaskOptions *options)
+{
+    AIDocumentHandle doc = NULL;
+    if (N.doc->GetDocument(&doc) != 0 || !doc) return "请先打开文档。";
+    ArtVec selection = {0};
+    CollectTopSelectedArts(&selection);
+    plan->selectedCount = selection.count;
+    ArtVec all = {0};
+    ArtVec *arts = &selection;
+    const char *error = NULL;
+    if (options->byBoard && !options->selectedOnly) {
+        arts = &all;
+        AILayerHandle first = NULL;
+        if (N.layer->GetFirstLayer(&first) != 0 || !WalkEditableLayers(first, arts)) {
+            error = "无法读取可编辑图层中的对象。";
+        }
+        if (!error) SortArtsByPaintOrder(arts);
+    }
+    if (!error && arts->count) {
+        plan->items = (AutoMaskItem *)calloc((size_t)arts->count, sizeof(*plan->items));
+        if (!plan->items) error = "内存不足。";
+    }
+    if (!error) {
+        for (int i = 0; i < arts->count; i++) {
+            AutoMaskItem *item = &plan->items[i];
+            item->art = arts->items[i];
+            AIBoolean layerGroup = 0;
+            int32_t attrs = 0;
+            item->bounded = N.art->GetLayerOfArt(item->art, &item->layer) == 0 && item->layer &&
+                N.art->IsArtLayerGroup(item->art, &layerGroup) == 0 && !layerGroup &&
+                N.art->GetArtUserAttr(item->art, kArtIsClipMask | kArtPartOfCompound, &attrs) == 0 && !attrs &&
+                (arts == &all || !HasAncestorInVec(item->art, arts)) && GetArtEffectiveBounds(item->art, &item->bounds);
+        }
+        if (options->byBoard) error = PlanArtboardMasks(plan, options, arts->count);
+        else if (!PlanObjectMasks(plan, options, arts->count)) error = "内存不足。";
+    }
+    ArtVecFree(&selection);
+    ArtVecFree(&all);
+    return error;
+}
+
+static const char *PrepareAutoMask(const char *req, AutoMaskPlan *plan, AutoMaskOptions *options)
+{
+    const char *error = ReadAutoMaskOptions(req, options);
+    if (error) return error;
+    return BuildAutoMaskPlan(plan, options);
+}
+
+static void AppendAutoMaskError(StrBuf *out, const char *error)
+{
+    SbAppend(out, "{\"ok\":false,\"error\":");
+    SbAppendJsonStr(out, error);
+    SbAppend(out, "}");
+}
+
+static void HandleBatchMaskAutoInspect(const char *req, StrBuf *out)
+{
+    AutoMaskPlan plan = {0};
+    AutoMaskOptions options;
+    const char *error = PrepareAutoMask(req, &plan, &options);
+    if (error) {
+        AppendAutoMaskError(out, error);
+        FreeAutoMaskPlan(&plan);
+        return;
+    }
+    const double mmPerPt = 25.4 / 72.0;
+    SbAppend(out, "{\"ok\":true,\"data\":{");
+    if (options.byBoard) {
+        SbAppendFmt(out, "\"artboardCount\":%d,\"activeIndex\":%d,\"activeName\":",
+            plan.artboardCount, plan.activeIndex);
+        SbAppendJsonStr(out, plan.activeName);
+        SbAppendFmt(out, ",\"activeWidthMm\":%.2f,\"activeHeightMm\":%.2f,\"selectedCount\":%d,"
+            "\"targetArtboards\":%d,\"matchedArtboards\":%d,\"matchedItems\":%d,\"layerCount\":%d,\"invalidBounds\":%d",
+            (plan.activeBounds.right - plan.activeBounds.left) * mmPerPt,
+            (plan.activeBounds.top - plan.activeBounds.bottom) * mmPerPt,
+            plan.selectedCount, plan.targetArtboards, plan.matchedArtboards, plan.matchedItems,
+            plan.layers.count, plan.invalidBounds);
+    } else {
+        SbAppendFmt(out, "\"selectedCount\":%d,\"validCount\":%d,\"invalidCount\":%d",
+            plan.selectedCount, plan.validCount, plan.invalidBounds);
+    }
+    SbAppendFmt(out, ",\"baseCount\":%d,\"widthMm\":%.2f,\"heightMm\":%.2f,\"diameterMm\":%.2f,"
+        "\"uniformWidth\":%s,\"uniformHeight\":%s,\"uniformDiameter\":%s}}",
+        plan.baseCount, plan.baseWidthPt * mmPerPt, plan.baseHeightPt * mmPerPt,
+        plan.baseDiameterPt * mmPerPt, plan.uniformWidth ? "true" : "false",
+        plan.uniformHeight ? "true" : "false", plan.uniformDiameter ? "true" : "false");
+    FreeAutoMaskPlan(&plan);
+}
+
+typedef struct {
+    AIArtHandle art, parent, next;
+    int moved;
+} AutoMaskMove;
+
+static AIErr ApplyAutoMaskJob(AutoMaskPlan *plan, AutoMaskJob *job, const char *shape,
+                             const AIPathStyle *emptyStyle, int *duplicated, int *recoveryFailed)
+{
+    AutoMaskMove *moves = (AutoMaskMove *)calloc((size_t)job->count, sizeof(*moves));
+    if (!moves) return -1;
+    AIArtHandle group = NULL, path = NULL;
+    AIArtHandle anchor = plan->items[job->items[0]].art;
+    AIErr err = N.art->NewArt(kGroupArt, kPlaceAbove, anchor, &group);
+    if (!err && !group) err = -1;
+    int copies = 0;
+    for (int i = 0; !err && i < job->count; i++) {
+        AutoMaskItem *item = &plan->items[job->items[i]];
+        AutoMaskMove *move = &moves[i];
+        move->art = item->art;
+        if (item->uses > 1) {
+            AIArtHandle copy = NULL;
+            err = N.art->DuplicateArt(item->art, kPlaceInsideOnBottom, group, &copy);
+            if (!err && !copy) err = -1;
+            if (!err) copies++;
+        } else {
+            err = N.art->GetArtParent(item->art, &move->parent);
+            if (!err && !move->parent) err = -1;
+            if (!err) err = N.art->GetArtSibling(item->art, &move->next);
+            if (!err) {
+                err = N.art->ReorderArt(item->art, kPlaceInsideOnBottom, group);
+                move->moved = !err;
+            }
+        }
+    }
+    if (!err) err = CreateShapeMaskPath(group, &job->bounds, shape, emptyStyle, &path);
+    if (!err) {
+        for (int i = 0; i < job->count; i++) plan->items[job->items[i]].uses--;
+        job->group = group;
+        *duplicated += copies;
+    } else if (group) {
+        /* 先按相反顺序移回原件，确保删组时只会删除本次新建内容。 */
+        for (int i = job->count - 1; i >= 0; i--) {
+            AutoMaskMove *move = &moves[i];
+            if (!move->moved) continue;
+            AIErr restore = move->next ? N.art->ReorderArt(move->art, kPlaceAbove, move->next) :
+                N.art->ReorderArt(move->art, kPlaceInsideOnBottom, move->parent);
+            if (restore) *recoveryFailed = 1;
+        }
+        if (!*recoveryFailed && N.art->DisposeArt(group) != 0) *recoveryFailed = 1;
+    }
+    free(moves);
+    return err;
+}
+
+static void HandleBatchMaskAutoRun(const char *req, StrBuf *out)
+{
+    DWORD start = GetTickCount();
+    AutoMaskPlan plan = {0};
+    AutoMaskOptions options;
+    const char *error = PrepareAutoMask(req, &plan, &options);
+    if (error || !plan.jobCount) {
+        if (!error) {
+            if (plan.invalidBounds) error = "边距调整后没有可用的蒙版范围，请检查边距和对象尺寸。";
+            else if (options.byBoard) error = "所选画板范围内没有可蒙版的对象。";
+            else error = "请先选中要蒙版的对象。";
+        }
+        AppendAutoMaskError(out, error);
+        FreeAutoMaskPlan(&plan);
+        return;
+    }
+
+    if (N.undo) {
+        UStr undo = {0}, redo = {0};
+        if (Utf8ToUStr("撤销自动蒙版", &undo) && Utf8ToUStr("重做自动蒙版", &redo)) {
+            N.undo->SetUndoTextUS(&undo, &redo);
+        }
+        if (undo.fImpl) N.ustr->Destroy(&undo);
+        if (redo.fImpl) N.ustr->Destroy(&redo);
+    }
+    AIPathStyle emptyStyle = {0};
+    emptyStyle.fill.color.kind = kNoneColor;
+    emptyStyle.stroke.color.kind = kNoneColor;
+    emptyStyle.resolution = 800.0;
+    int created = 0, duplicated = 0, maskedItems = 0, recoveryFailed = 0;
+    AIErr err = 0;
+    for (; created < plan.jobCount; created++) {
+        AutoMaskJob *job = &plan.jobs[created];
+        err = ApplyAutoMaskJob(&plan, job, options.shape, &emptyStyle, &duplicated, &recoveryFailed);
+        if (err) break;
+        maskedItems += job->count;
+    }
+    if (created) {
+        N.match->DeselectAll();
+        for (int i = 0; i < created; i++) SelectArtRecursive(plan.jobs[i].group);
+    }
+    N.doc->RedrawDocument();
+    if (err) {
+        SbAppendFmt(out, "{\"ok\":false,\"error\":\"自动蒙版在完成 %d 组后中止（错误码 0x%08X）。%s\"}",
+            created, (unsigned)err, created || recoveryFailed ? "可用 Ctrl+Z 撤回本次改动。" : "");
+    } else {
+        int skipped = options.byBoard ? plan.targetArtboards - plan.matchedArtboards : plan.invalidBounds;
+        SbAppendFmt(out, "{\"ok\":true,\"data\":{\"count\":%d,\"skipped\":%d,\"duplicated\":%d,\"maskedItems\":%d,"
+            "\"artboardCount\":%d,\"invalidBounds\":%d,\"selectedCount\":%d,\"groupMode\":\"%s\",\"elapsedMs\":%lu,\"shape\":",
+            created, skipped, duplicated, maskedItems, plan.matchedArtboards,
+            plan.invalidBounds, plan.selectedCount, options.combined ? "combined" : "each", GetTickCount() - start);
+        SbAppendJsonStr(out, options.shape);
+        SbAppend(out, "}}");
+    }
+    FreeAutoMaskPlan(&plan);
+}
+
+/* ---------------- 自动拼版 ---------------- */
+
+typedef struct {
+    AILayerHandle handle;
+    char id[48];
+    char name[256];
+    int depth;
+    int visible;
+    int editable;
+    int isTemplate;
+} ImposeLayerInfo;
+
+typedef struct {
+    ImposeLayerInfo *entries;
+    int count;
+    int capacity;
+} ImposeLayers;
+
+static ArtVec g_imposePickedDies;
+static ArtVec g_imposePickedItems;
+
+static void ClearImposePicked(void)
+{
+    ArtVecFree(&g_imposePickedDies);
+    ArtVecFree(&g_imposePickedItems);
+}
+
+typedef struct {
+    AIArtHandle art;
+    AILayerHandle layer;
+    double cx, cy, width, height;
+    double primary, secondary;
+    int index;
+} ImposeSlot;
+
+static int IsImposeGuide(AIArtHandle art)
+{
+    short type = 0;
+    AIBoolean guide = 0;
+    return N.art->GetArtType(art, &type) == 0 && type == kPathArt &&
+           N.path->GetPathGuide(art, &guide) == 0 && guide;
+}
+
+static int GetArtEffectiveBounds(AIArtHandle art, AIRealRect *out)
+{
+    short type = 0;
+    if (N.art->GetArtType(art, &type) != 0) return 0;
+    if (type != kGroupArt) return GetArtVisualBounds(art, out);
+
+    AIBoolean clipped = 0;
+    AIArtHandle child = NULL;
+    if (N.group->GetGroupClipped(art, &clipped) != 0 ||
+        N.art->GetArtFirstChild(art, &child) != 0) return 0;
+    int found = 0;
+    while (child) {
+        int32_t mask = 0;
+        int32_t hidden = 0;
+        AIRealRect bounds;
+        int haveBounds = 0;
+        if (clipped) {
+            haveBounds = N.art->GetArtUserAttr(child, kArtIsClipMask, &mask) == 0 &&
+                         (mask & kArtIsClipMask) && GetArtVisualBounds(child, &bounds);
+        } else if (N.art->GetArtUserAttr(child, kArtHidden, &hidden) == 0 &&
+                   !(hidden & kArtHidden) && !IsImposeGuide(child)) {
+            haveBounds = GetArtEffectiveBounds(child, &bounds);
+        }
+        if (haveBounds) {
+            if (found) {
+                out->left = fmin(out->left, bounds.left);
+                out->top = fmax(out->top, bounds.top);
+                out->right = fmax(out->right, bounds.right);
+                out->bottom = fmin(out->bottom, bounds.bottom);
+            } else {
+                *out = bounds;
+                found = 1;
+            }
+        }
+        AIArtHandle next = NULL;
+        if (N.art->GetArtSibling(child, &next) != 0) return 0;
+        child = next;
+    }
+    return found || (clipped && GetArtVisualBounds(art, out));
+}
+
+static int ReadImposeSlot(AIArtHandle art, ImposeSlot *slot)
+{
+    AIRealRect bounds;
+    if (!GetArtEffectiveBounds(art, &bounds)) return 0;
+    slot->width = bounds.right - bounds.left;
+    slot->height = bounds.top - bounds.bottom;
+    if (!isfinite(slot->width) || !isfinite(slot->height) ||
+        slot->width <= 0.5 || slot->height <= 0.5) return 0;
+    slot->art = art;
+    slot->cx = bounds.left + slot->width * 0.5;
+    slot->cy = bounds.bottom + slot->height * 0.5;
+    return N.art->GetLayerOfArt(art, &slot->layer) == 0 && slot->layer;
+}
+
+static int AddImposeLayer(ImposeLayers *layers, AIDocumentHandle doc, AILayerHandle layer,
+                          int depth, const ImposeLayerInfo *parent)
+{
+    AIBoolean visible = 0, editable = 0, isTemplate = 0;
+    if (N.layer->GetLayerVisible(layer, &visible) != 0 ||
+        N.layer->GetLayerEditable(layer, &editable) != 0 ||
+        N.layer->GetLayerIsTemplate(layer, &isTemplate) != 0) return 0;
+
+    ImposeLayerInfo info = {0};
+    info.handle = layer;
+    info.depth = depth;
+    info.visible = visible && (!parent || parent->visible);
+    info.editable = editable && (!parent || parent->editable);
+    info.isTemplate = isTemplate || (parent && parent->isTemplate);
+    snprintf(info.id, sizeof(info.id), "%llx:%llx", (unsigned long long)(uintptr_t)doc,
+             (unsigned long long)(uintptr_t)layer);
+    GetLayerTitleUtf8(layer, info.name, sizeof(info.name));
+
+    if (layers->count == layers->capacity) {
+        if (layers->capacity > INT32_MAX / 2) return 0;
+        int capacity = layers->capacity ? layers->capacity * 2 : 16;
+        ImposeLayerInfo *entries = realloc(layers->entries, (size_t)capacity * sizeof(*entries));
+        if (!entries) return 0;
+        layers->entries = entries;
+        layers->capacity = capacity;
+    }
+    layers->entries[layers->count++] = info;
+
+    AILayerHandle child = NULL;
+    if (N.layer->GetLayerFirstChild(layer, &child) != 0) return 0;
+    while (child) {
+        if (!AddImposeLayer(layers, doc, child, depth + 1, &info)) return 0;
+        AILayerHandle next = NULL;
+        if (N.layer->GetNextLayer(child, &next) != 0) return 0;
+        child = next;
+    }
+    return 1;
+}
+
+static int CollectImposeLayers(AIDocumentHandle doc, ImposeLayers *layers)
+{
+    AILayerHandle layer = NULL;
+    if (N.layer->GetFirstLayer(&layer) != 0) {
+        int32_t count = 0;
+        if (N.layer->CountLayers(&count) != 0) return 0;
+        for (int32_t i = 0; i < count; i++) {
+            if (N.layer->GetNthLayer(i, &layer) != 0 || !layer) return 0;
+            int alreadyListed = 0;
+            for (int j = 0; j < layers->count; j++) {
+                if (layers->entries[j].handle == layer) { alreadyListed = 1; break; }
+            }
+            if (!alreadyListed && !AddImposeLayer(layers, doc, layer, 0, NULL)) return 0;
+        }
+        return 1;
+    }
+    while (layer) {
+        if (!AddImposeLayer(layers, doc, layer, 0, NULL)) return 0;
+        AILayerHandle next = NULL;
+        if (N.layer->GetNextLayer(layer, &next) != 0) return 0;
+        layer = next;
+    }
+    return 1;
+}
+
+static int FindImposeLayerById(const ImposeLayers *layers, const char *id)
+{
+    if (!*id) return -1;
+    for (int i = 0; i < layers->count; i++) {
+        if (strcmp(layers->entries[i].id, id) == 0) return i;
+    }
+    return -1;
+}
+
+static int IsImposeArtVisible(AIArtHandle art)
+{
+    while (art) {
+        int32_t attr = 0;
+        AIArtHandle parent = NULL;
+        if (N.art->GetArtUserAttr(art, kArtHidden, &attr) == 0 && (attr & kArtHidden)) return 0;
+        if (N.art->GetArtParent(art, &parent) != 0 || parent == art) break;
+        art = parent;
+    }
+    return 1;
+}
+
+static int AppendImposeArt(ArtVec *out, AIArtHandle art)
+{
+    int previous = out->count;
+    ArtVecPushUnique(out, art);
+    return out->count > previous;
+}
+
+static int IsUsableImposeArt(const ImposeLayers *layers, AIArtHandle art, int forItems)
+{
+    ImposeSlot slot;
+    AIBoolean isLayerGroup = 0;
+    if (N.art->IsArtLayerGroup(art, &isLayerGroup) != 0 || isLayerGroup || IsImposeGuide(art) ||
+        !IsImposeArtVisible(art) || (forItems && !IsArtVisibleAndUnlocked(art)) ||
+        !ReadImposeSlot(art, &slot)) return 0;
+    for (int i = 0; i < layers->count; i++) {
+        const ImposeLayerInfo *layer = &layers->entries[i];
+        if (layer->handle == slot.layer) return layer->visible && (!forItems || (layer->editable && !layer->isTemplate));
+    }
+    return 0;
+}
+
+static int MarkLivePickedSubtree(AIArtHandle art, const ArtVec *picked, unsigned char *seen, int *found)
+{
+    for (int i = 0; i < picked->count; i++) {
+        if (!seen[i] && art == picked->items[i]) {
+            seen[i] = 1;
+            if (++*found == picked->count) return 1;
+            break;
+        }
+    }
+    short type = 0;
+    if (N.art->GetArtType(art, &type) != 0) return 0;
+    if (type != kGroupArt && type != kCompoundPathArt) return 1;
+    AIArtHandle child = NULL;
+    if (N.art->GetArtFirstChild(art, &child) != 0) return 0;
+    while (child) {
+        if (!MarkLivePickedSubtree(child, picked, seen, found)) return 0;
+        if (*found == picked->count) return 1;
+        AIArtHandle next = NULL;
+        if (N.art->GetArtSibling(child, &next) != 0) return 0;
+        child = next;
+    }
+    return 1;
+}
+
+static int PruneImposePicked(const ImposeLayers *layers, ArtVec *picked, int forItems, ArtVec *out)
+{
+    if (!picked->count) return 1;
+    unsigned char *seen = calloc((size_t)picked->count, 1);
+    if (!seen) return 0;
+    int found = 0, ok = 1;
+    for (int i = 0; ok && i < layers->count && found < picked->count; i++) {
+        AIArtHandle root = NULL;
+        ok = N.art->GetFirstArtOfLayer(layers->entries[i].handle, &root) == 0 &&
+             (!root || MarkLivePickedSubtree(root, picked, seen, &found));
+    }
+    for (int i = 0; ok && i < picked->count; i++) {
+        AIArtHandle art = picked->items[i];
+        if (seen[i] && IsUsableImposeArt(layers, art, forItems)) ok = AppendImposeArt(out, art);
+    }
+    if (ok) {
+        if (out->count) memcpy(picked->items, out->items, (size_t)out->count * sizeof(*out->items));
+        picked->count = out->count;
+    }
+    free(seen);
+    return ok;
+}
+
+static int CollectImposeLayerArts(const ImposeLayerInfo *layer, int forItems, ArtVec *out)
+{
+    if (!layer->visible || (forItems && (!layer->editable || layer->isTemplate))) return 1;
+    AIArtHandle root = NULL, art = NULL;
+    if (N.art->GetFirstArtOfLayer(layer->handle, &root) != 0 ||
+        (root && N.art->GetArtFirstChild(root, &art) != 0)) return 0;
+    while (art) {
+        AILayerHandle owner = NULL;
+        AIBoolean layerGroup = 0;
+        if (N.art->GetLayerOfArt(art, &owner) != 0 ||
+            N.art->IsArtLayerGroup(art, &layerGroup) != 0) return 0;
+        if (owner == layer->handle && !layerGroup && !IsImposeGuide(art)) {
+            ImposeSlot slot;
+            int usable = forItems ? IsArtVisibleAndUnlocked(art) && ReadImposeSlot(art, &slot) : IsImposeArtVisible(art);
+            if (usable && !AppendImposeArt(out, art)) return 0;
+        }
+        AIArtHandle next = NULL;
+        if (N.art->GetArtSibling(art, &next) != 0) return 0;
+        art = next;
+    }
+    return 1;
+}
+
+static int IsUnclippedImposeGroup(AIArtHandle art)
+{
+    short type = 0;
+    AIBoolean clipped = 0;
+    return N.art->GetArtType(art, &type) == 0 && type == kGroupArt &&
+           N.group->GetGroupClipped(art, &clipped) == 0 && !clipped;
+}
+
+/* 返回 1 表示只含闭合刀线，0 表示需要按直接子对象处理，-1 表示读取失败。 */
+static int ExtractImposePureDieCuts(AIArtHandle group, ArtVec *out)
+{
+    AIArtHandle child = NULL;
+    if (N.art->GetArtFirstChild(group, &child) != 0) return -1;
+    int previous = out->count;
+    while (child) {
+        if (IsImposeArtVisible(child) && !IsImposeGuide(child)) {
+            if (IsUnclippedImposeGroup(child)) {
+                int result = ExtractImposePureDieCuts(child, out);
+                if (result <= 0) return result;
+            } else {
+                if (!IsClosedDieCutGeometry(child, 0)) return 0;
+                if (!AppendImposeArt(out, child)) return -1;
+            }
+        }
+        AIArtHandle next = NULL;
+        if (N.art->GetArtSibling(child, &next) != 0) return -1;
+        child = next;
+    }
+    return out->count > previous;
+}
+
+static int CollectImposeDieCuts(const ArtVec *top, const ImposeLayers *layers, ArtVec *out)
+{
+    if (top->count == 1 && IsUnclippedImposeGroup(top->items[0])) {
+        AIArtHandle group = top->items[0];
+        int result = ExtractImposePureDieCuts(group, out);
+        if (result < 0) return 0;
+        if (result > 0) return 1;
+        out->count = 0;
+        AIArtHandle child = NULL;
+        if (N.art->GetArtFirstChild(group, &child) != 0) return 0;
+        while (child) {
+            ImposeSlot slot;
+            int usable = layers ? IsUsableImposeArt(layers, child, 0) :
+                IsImposeArtVisible(child) && !IsImposeGuide(child) && ReadImposeSlot(child, &slot);
+            if (usable && !AppendImposeArt(out, child)) return 0;
+            AIArtHandle next = NULL;
+            if (N.art->GetArtSibling(child, &next) != 0) return 0;
+            child = next;
+        }
+        if (out->count >= 2) return 1;
+        out->count = 0;
+    }
+    for (int i = 0; i < top->count; i++) {
+        ImposeSlot slot;
+        if (ReadImposeSlot(top->items[i], &slot) && !AppendImposeArt(out, slot.art)) return 0;
+    }
+    return 1;
+}
+
+static int CollectLayerDieCuts(const ImposeLayerInfo *layer, ArtVec *out)
+{
+    ArtVec top = {0};
+    int ok = CollectImposeLayerArts(layer, 0, &top) && CollectImposeDieCuts(&top, NULL, out);
+    ArtVecFree(&top);
+    return ok;
+}
+
+static int CollectPickedDieCuts(const ImposeLayers *layers, const ArtVec *selection, ArtVec *out)
+{
+    ArtVec top = {0};
+    int ok = 1;
+    for (int i = 0; ok && i < selection->count; i++) {
+        AIArtHandle art = selection->items[i];
+        if (IsUsableImposeArt(layers, art, 0)) ok = AppendImposeArt(&top, art);
+    }
+    if (ok) ok = CollectImposeDieCuts(&top, layers, out);
+    ArtVecFree(&top);
+    return ok;
+}
+
+static int LayerNameContains(const char *name, const char *const *words, int count)
+{
+    char lower[256];
+    size_t i = 0;
+    for (; name[i] && i < sizeof(lower) - 1; i++) {
+        char c = name[i];
+        lower[i] = c >= 'A' && c <= 'Z' ? (char)(c + ('a' - 'A')) : c;
+    }
+    lower[i] = '\0';
+    for (int j = 0; j < count; j++) if (strstr(lower, words[j])) return 1;
+    return 0;
+}
+
+static int PickDefaultImposeLayer(const ImposeLayers *layers, int excluded, int forItems)
+{
+    static const char *const dieWords[] = { "刀线", "刀版", "刀模", "套刀", "模切", "切线", "刀口", "格位", "卡位",
+        "dieline", "die-line", "die_line", "diecut", "die-cut", "die_cut", "cutline", "die", "cut" };
+    static const char *const itemWords[] = { "印刷", "四色", "彩印", "图稿", "图案", "画面", "内容", "卡牌", "拼版", "设计", "主图",
+        "印面", "正面", "背面", "print", "cmyk", "4c", "artwork", "graphic", "card", "art", "content", "design", "item" };
+    int best = -1, bestScore = -1;
+    for (int i = 0; i < layers->count; i++) {
+        if (i == excluded) continue;
+        const ImposeLayerInfo *layer = &layers->entries[i];
+        int score = 0;
+        if (layer->visible && (!forItems || (layer->editable && !layer->isTemplate))) {
+            ArtVec arts = {0};
+            int ok = forItems ? CollectImposeLayerArts(layer, 1, &arts) : CollectLayerDieCuts(layer, &arts);
+            int hasArt = ok && arts.count > 0;
+            ArtVecFree(&arts);
+            int looksDie = LayerNameContains(layer->name, dieWords, sizeof(dieWords) / sizeof(dieWords[0]));
+            int looksItem = LayerNameContains(layer->name, itemWords, sizeof(itemWords) / sizeof(itemWords[0]));
+            score = hasArt;
+            if (forItems) {
+                static const char *const markWords[] = { "标记", "色标", "套准", "registration", "marks" };
+                int looksMark = LayerNameContains(layer->name, markWords, sizeof(markWords) / sizeof(markWords[0]));
+                if (looksItem && !looksMark && hasArt) score = 5;
+                else if (!looksDie && !looksMark && hasArt) score = 3;
+                else if (looksItem && !looksMark) score = 2;
+            } else {
+                if (looksDie && hasArt) score = 5;
+                else if (looksDie) score = 3;
+                else if (!looksItem && hasArt) score = 2;
+            }
+        }
+        if (score > bestScore) { best = i; bestScore = score; }
+        if (score == 5) break;
+    }
+    return best;
+}
+
+static void PickDefaultImposeLayers(const ImposeLayers *layers, int *dieIdx, int *itemIdx)
+{
+    if (layers->count <= 1) {
+        *dieIdx = *itemIdx = layers->count - 1;
+        return;
+    }
+    if (*dieIdx < 0) *dieIdx = PickDefaultImposeLayer(layers, *itemIdx, 0);
+    if (*itemIdx < 0) *itemIdx = PickDefaultImposeLayer(layers, *dieIdx, 1);
+}
+
+static int RemoveImposeOverlap(ArtVec *items, const ArtVec *dieCuts)
+{
+    int kept = 0;
+    for (int i = 0; i < items->count; i++) {
+        AIArtHandle art = items->items[i];
+        if (ArtVecContains(dieCuts, art) || HasAncestorInVec(art, dieCuts)) continue;
+        ArtVec source = { &art, 1, 1 };
+        int wrapsDieCut = 0;
+        for (int j = 0; j < dieCuts->count && !wrapsDieCut; j++) {
+            wrapsDieCut = HasAncestorInVec(dieCuts->items[j], &source);
+        }
+        if (!wrapsDieCut) items->items[kept++] = art;
+    }
+    int removed = items->count - kept;
+    items->count = kept;
+    return removed;
+}
+
+static int CompareNumber(const void *left, const void *right)
+{
+    double a = *(const double *)left, b = *(const double *)right;
+    return (a > b) - (a < b);
+}
+
+static int CompareImposePrimary(const void *left, const void *right)
+{
+    const ImposeSlot *a = left, *b = right;
+    int cmp = CompareNumber(&a->primary, &b->primary);
+    return cmp ? cmp : (a->index > b->index) - (a->index < b->index);
+}
+
+static int CompareImposeSecondary(const void *left, const void *right)
+{
+    const ImposeSlot *a = left, *b = right;
+    int cmp = CompareNumber(&a->secondary, &b->secondary);
+    return cmp ? cmp : CompareImposePrimary(left, right);
+}
+
+static int SortSpatialItems(ImposeSlot *slots, int count, const char *order, int *rows, int *cols)
+{
+    *rows = *cols = 0;
+    if (count == 0) return 1;
+    int vertical = order[0] == 'v';
+    int snake = strstr(order, "-snake-") != NULL;
+    int reversePrimary = strcmp(order, "h-lr-bt") == 0 || strcmp(order, "v-tb-rl") == 0;
+    int reverseSecondary = strcmp(order, "h-rl-tb") == 0 || strcmp(order, "v-bt-lr") == 0;
+    double *sizes = malloc((size_t)count * sizeof(*sizes));
+    if (!sizes) return 0;
+    for (int i = 0; i < count; i++) {
+        ImposeSlot *slot = &slots[i];
+        sizes[i] = vertical ? slot->width : slot->height;
+        slot->primary = vertical ? slot->cx : -slot->cy;
+        slot->secondary = vertical ? -slot->cy : slot->cx;
+        if (reversePrimary) slot->primary = -slot->primary;
+        if (reverseSecondary) slot->secondary = -slot->secondary;
+        slot->index = i;
+    }
+    qsort(sizes, (size_t)count, sizeof(*sizes), CompareNumber);
+    double median = (sizes[(count - 1) / 2] + sizes[count / 2]) * 0.5;
+    double tolerance = fmax(median * 0.45, 2.0);
+    free(sizes);
+    qsort(slots, (size_t)count, sizeof(*slots), CompareImposePrimary);
+
+    int groups = 0, maxBand = 0;
+    for (int start = 0; start < count;) {
+        int end = start + 1;
+        while (end < count && slots[end].primary - slots[start].primary <= tolerance) end++;
+        int band = end - start;
+        if (snake && groups % 2) {
+            for (int i = start; i < end; i++) slots[i].secondary = -slots[i].secondary;
+        }
+        qsort(slots + start, (size_t)band, sizeof(*slots), CompareImposeSecondary);
+        if (band > maxBand) maxBand = band;
+        groups++;
+        start = end;
+    }
+    *rows = vertical ? maxBand : groups;
+    *cols = vertical ? groups : maxBand;
+    return 1;
+}
+
+static ImposeSlot *ReadImposeSlots(const ArtVec *vec)
+{
+    if (!vec->count) return NULL;
+    ImposeSlot *slots = calloc((size_t)vec->count, sizeof(*slots));
+    if (!slots) return NULL;
+    for (int i = 0; i < vec->count; i++) {
+        if (!ReadImposeSlot(vec->items[i], &slots[i])) {
+            free(slots);
+            return NULL;
+        }
+    }
+    return slots;
+}
+
+static void WriteImposeStatus(StrBuf *out, const ImposeLayers *layers,
+                              const ImposeLayerInfo *die, const ImposeLayerInfo *item,
+                              const ArtVec *dieCuts, const ArtVec *items, int objectMode,
+                              int pickedDieCount, int pickedItemCount)
+{
+    int rows = 0, cols = 0;
+    ImposeSlot *slots = ReadImposeSlots(dieCuts);
+    if (slots) {
+        SortSpatialItems(slots, dieCuts->count, "h-lr-tb", &rows, &cols);
+        free(slots);
+    }
+    SbAppend(out, "{\"ok\":true,\"data\":{\"layers\":[");
+    for (int i = 0; i < layers->count; i++) {
+        const ImposeLayerInfo *layer = &layers->entries[i];
+        SbAppend(out, i ? ",{\"id\":" : "{\"id\":");
+        SbAppendJsonStr(out, layer->id);
+        SbAppend(out, ",\"name\":");
+        SbAppendJsonStr(out, layer->name);
+        SbAppendFmt(out, ",\"depth\":%d,\"visible\":%s,\"editable\":%s,\"isTemplate\":%s}",
+            layer->depth, layer->visible ? "true" : "false", layer->editable ? "true" : "false",
+            layer->isTemplate ? "true" : "false");
+    }
+    SbAppend(out, "],\"dieLayerId\":");
+    SbAppendJsonStr(out, die ? die->id : "");
+    SbAppend(out, ",\"itemLayerId\":");
+    SbAppendJsonStr(out, item ? item->id : "");
+    SbAppendFmt(out, ",\"sourceMode\":\"%s\",\"pickedDieCount\":%d,\"pickedItemCount\":%d",
+        objectMode ? "object" : "layer", pickedDieCount, pickedItemCount);
+    SbAppendFmt(out, ",\"dieCount\":%d,\"itemCount\":%d,\"rows\":%d,\"cols\":%d,"
+        "\"sameLayer\":%s,\"dieHidden\":%s,\"itemHidden\":%s,\"itemLocked\":%s,\"itemTemplate\":%s}}",
+        dieCuts->count, items->count, rows, cols, die && die == item ? "true" : "false",
+        die && !die->visible ? "true" : "false", item && !item->visible ? "true" : "false",
+        item && !item->editable ? "true" : "false", item && item->isTemplate ? "true" : "false");
+}
+
+static AIRealMatrix MakeImposeMatrix(const ImposeSlot *src, const ImposeSlot *dst, const char *rotation)
+{
+    AIRealMatrix mat = {1, 0, 0, 1, 0, 0};
+    int autoRotate = strcmp(rotation, "auto") == 0 &&
+        (src->width > src->height * 1.05 ? dst->height > dst->width * 1.05 :
+         src->height > src->width * 1.05 && dst->width > dst->height * 1.05);
+    if (autoRotate || strcmp(rotation, "90") == 0) mat = (AIRealMatrix){0, -1, 1, 0, 0, 0};
+    else if (strcmp(rotation, "180") == 0) mat = (AIRealMatrix){-1, 0, 0, -1, 0, 0};
+    else if (strcmp(rotation, "270") == 0) mat = (AIRealMatrix){0, 1, -1, 0, 0, 0};
+    mat.tx = dst->cx - (mat.a * src->cx + mat.c * src->cy);
+    mat.ty = dst->cy - (mat.b * src->cx + mat.d * src->cy);
+    return mat;
+}
+
+typedef struct {
+    int source;
+    int move;
+    AIArtHandle result;
+    AIRealMatrix matrix;
+} ImposePlacement;
+
+static void SetImposeUndoText(void)
+{
+    if (!N.undo || !N.undo->SetUndoTextUS) return;
+    UStr undo = {0}, redo = {0};
+    if (Utf8ToUStr("撤销自动拼版", &undo) && Utf8ToUStr("重做自动拼版", &redo)) {
+        N.undo->SetUndoTextUS(&undo, &redo);
+    }
+    if (undo.fImpl) N.ustr->Destroy(&undo);
+    if (redo.fImpl) N.ustr->Destroy(&redo);
+}
+
+static void HandleImposeRun(const char *req, StrBuf *out, const ArtVec *dieCuts, const ArtVec *items)
+{
+    DWORD started = GetTickCount();
+    int dieCount = dieCuts->count, itemCount = items->count;
+    if (!N.xform || !N.xform->TransformArt) {
+        SbAppend(out, "{\"ok\":false,\"error\":\"当前 Illustrator 缺少拼版所需的变换接口。\"}");
+        return;
+    }
+    char placement[16], order[24], fill[16], itemOrder[16], rotation[16];
+    if (!JsonGetStr(req, "placement", placement, sizeof(placement)) || !*placement) strcpy(placement, "move");
+    if (!JsonGetStr(req, "order", order, sizeof(order)) || !*order) strcpy(order, "h-lr-tb");
+    if (!JsonGetStr(req, "fillMode", fill, sizeof(fill)) || !*fill) strcpy(fill, "once");
+    if (!JsonGetStr(req, "itemOrder", itemOrder, sizeof(itemOrder)) || !*itemOrder) strcpy(itemOrder, "pos_h");
+    if (!JsonGetStr(req, "rotation", rotation, sizeof(rotation)) || !*rotation) strcpy(rotation, "0");
+    int move = strcmp(placement, "copy") != 0;
+    int cycle = strcmp(fill, "cycle") == 0, group = strcmp(fill, "group") == 0;
+    int rows, cols, ignoredRows, ignoredCols;
+    int placeCount = cycle || group || dieCount < itemCount ? dieCount : itemCount;
+    ImposeSlot *slots = ReadImposeSlots(dieCuts);
+    ImposeSlot *srcs = ReadImposeSlots(items);
+    ImposePlacement *placements = calloc((size_t)placeCount, sizeof(*placements));
+    int *remaining = calloc((size_t)itemCount, sizeof(*remaining));
+    if (!slots || !srcs || !placements || !remaining ||
+        !SortSpatialItems(slots, dieCount, order, &rows, &cols) ||
+        (strcmp(itemOrder, "layer") != 0 && !SortSpatialItems(srcs, itemCount,
+            strcmp(itemOrder, "pos_v") == 0 ? "v-tb-lr" : "h-lr-tb", &ignoredRows, &ignoredCols))) {
+        SbAppend(out, "{\"ok\":false,\"error\":\"无法读取拼版边界，请检查图层内的对象。\"}");
+        goto done;
+    }
+    for (int i = 1; strcmp(itemOrder, "layer") == 0 && i < itemCount; i++) {
+        ImposeSlot key = srcs[i];
+        int j = i;
+        short orderResult = 0;
+        while (j > 0 && N.art->GetArtOrder(key.art, srcs[j - 1].art, &orderResult) == 0 &&
+               orderResult == kFirstBeforeSecond) {
+            srcs[j] = srcs[j - 1];
+            j--;
+        }
+        srcs[j] = key;
+    }
+    int unused = itemCount;
+    for (int i = 0; i < placeCount; i++) {
+        int source = i;
+        if (cycle) source = i % itemCount;
+        if (group) source = (int)((int64_t)i * itemCount / dieCount);
+        if (remaining[source]++ == 0) unused--;
+        placements[i].source = source;
+        placements[i].matrix = MakeImposeMatrix(&srcs[source], &slots[i], rotation);
+    }
+    SetImposeUndoText();
+    int placed = 0, moved = 0;
+    AIErr err = 0;
+    for (int i = 0; i < placeCount; i++) {
+        ImposePlacement *next = &placements[i];
+        const ImposeSlot *src = &srcs[next->source], *dst = &slots[i];
+        next->move = move && remaining[next->source] == 1;
+        remaining[next->source]--;
+        int sameLayer = src->layer == dst->layer;
+        AIArtHandle target = src->art;
+        if (next->move) {
+            if (sameLayer) {
+                short orderResult = 0;
+                err = N.art->GetArtOrder(target, dst->art, &orderResult);
+                if (!err && orderResult == kFirstBeforeSecond) err = N.art->ReorderArt(target, kPlaceBelow, dst->art);
+            }
+        } else {
+            target = NULL;
+            err = N.art->DuplicateArt(src->art, sameLayer ? kPlaceBelow : kPlaceAbove,
+                sameLayer ? dst->art : src->art, &target);
+            if (!err && !target) err = -1;
+        }
+        AIRealMatrix *mat = &next->matrix;
+        if (!err && (mat->a != 1.0 || fabs(mat->tx) > 1e-4 || fabs(mat->ty) > 1e-4)) {
+            err = TranslateArtRecursive(target, mat, 0);
+        }
+        if (err) {
+            if (!next->move && target) N.art->DisposeArt(target);
+            break;
+        }
+        next->result = target;
+        placed++;
+        moved += next->move;
+    }
+    if (placed) {
+        N.match->DeselectAll();
+        for (int i = 0; i < placed; i++) SelectArtRecursive(placements[i].result);
+    }
+    N.doc->RedrawDocument();
+    if (err) {
+        SbAppendFmt(out, "{\"ok\":false,\"error\":\"第 %d 格拼版失败（错误码 0x%08X，已放置 %d 格）。如画板已发生变化，请按 Ctrl+Z 撤回后重试。\"}",
+            placed + 1, (unsigned)err, placed);
+    } else {
+        SbAppendFmt(out, "{\"ok\":true,\"data\":{\"placed\":%d,\"moved\":%d,\"copied\":%d,\"emptySlots\":%d,"
+            "\"unusedItems\":%d,\"rows\":%d,\"cols\":%d,\"elapsedMs\":%lu}}",
+            placed, moved, placed - moved, dieCount - placed, unused, rows, cols, GetTickCount() - started);
+    }
+done:
+    free(remaining);
+    free(placements);
+    free(srcs);
+    free(slots);
+}
+
+static void HandleImpose(const char *action, const char *req, StrBuf *out)
+{
+    AIDocumentHandle doc = NULL;
+    if (N.doc->GetDocument(&doc) != 0 || !doc) {
+        g_imposeDoc = NULL;
+        ClearImposePicked();
+        SbAppend(out, "{\"ok\":false,\"error\":\"请先打开文档。\"}");
+        return;
+    }
+
+    char sourceMode[16] = {0};
+    JsonGetStr(req, "sourceMode", sourceMode, sizeof(sourceMode));
+    int run = strcmp(action, "imposeRun") == 0;
+    int pickDies = strcmp(action, "imposePickDies") == 0;
+    int pickItems = strcmp(action, "imposePickItems") == 0;
+    int clearObject = strcmp(action, "imposeClearObject") == 0;
+    int objectMode = pickDies || pickItems || clearObject || strcmp(sourceMode, "object") == 0;
+    int changedDoc = doc != g_imposeDoc;
+    ImposeLayers layers = {0};
+    ArtVec dieCuts = {0}, items = {0}, selection = {0};
+    const char *layerChanged = "所选图层已变更或文档已切换，请重新核对图层后再拼版。";
+    const char *error = objectMode ? "文档已切换，请重新设置刀线格位和拼版对象后再拼版。" : layerChanged;
+    if (changedDoc) {
+        ClearImposePicked();
+        if (run) goto done;
+        g_imposeDoc = doc;
+    }
+    error = "无法读取文档图层，请刷新后重试。";
+    if (!CollectImposeLayers(doc, &layers)) goto done;
+    error = "无法读取拼版格位或对象，请刷新后重试。";
+
+    if (objectMode) {
+        if (pickDies || pickItems) CollectTopSelectedArts(&selection);
+        if (clearObject) {
+            ClearImposePicked();
+        } else if (pickDies) {
+            if (!CollectPickedDieCuts(&layers, &selection, &dieCuts)) goto done;
+            if (!dieCuts.count) {
+                error = "请先在画布中选中闭合刀线或格位对象。";
+                goto done;
+            }
+            if (!PruneImposePicked(&layers, &g_imposePickedItems, 1, &items)) goto done;
+            RemoveImposeOverlap(&items, &dieCuts);
+            if (items.count) memcpy(g_imposePickedItems.items, items.items, (size_t)items.count * sizeof(*items.items));
+            g_imposePickedItems.count = items.count;
+        } else if (pickItems) {
+            for (int i = 0; i < selection.count; i++) {
+                AIArtHandle art = selection.items[i];
+                if (IsUsableImposeArt(&layers, art, 1) && !AppendImposeArt(&items, art)) goto done;
+            }
+            if (!items.count) {
+                error = "请先在画布中选中要拼版的可见、未锁定对象。";
+                goto done;
+            }
+            if (!PruneImposePicked(&layers, &g_imposePickedDies, 0, &dieCuts)) goto done;
+            RemoveImposeOverlap(&items, &dieCuts);
+            if (!items.count) {
+                error = "当前选中的是已设刀线，请选中要拼版的图稿对象。";
+                goto done;
+            }
+        } else {
+            if (!PruneImposePicked(&layers, &g_imposePickedDies, 0, &dieCuts) ||
+                !PruneImposePicked(&layers, &g_imposePickedItems, 1, &items)) goto done;
+            RemoveImposeOverlap(&items, &dieCuts);
+        }
+        error = NULL;
+        if (!run) WriteImposeStatus(out, &layers, NULL, NULL, &dieCuts, &items, 1, dieCuts.count, items.count);
+        else if (!dieCuts.count) error = "请先在画布中选中刀线并点击「设为刀线格位」。";
+        else if (!items.count) error = "请先在画布中选中图稿并点击「设为拼版对象」。";
+        else HandleImposeRun(req, out, &dieCuts, &items);
+        if (pickDies) {
+            ArtVecFree(&g_imposePickedDies);
+            g_imposePickedDies = dieCuts;
+            dieCuts = (ArtVec){0};
+        } else if (pickItems) {
+            ArtVecFree(&g_imposePickedItems);
+            g_imposePickedItems = items;
+            items = (ArtVec){0};
+        }
+        goto done;
+    }
+
+    char dieId[48] = {0}, itemId[48] = {0};
+    JsonGetStr(req, "dieLayerId", dieId, sizeof(dieId));
+    JsonGetStr(req, "itemLayerId", itemId, sizeof(itemId));
+    int dieIdx = changedDoc ? -1 : FindImposeLayerById(&layers, dieId);
+    int itemIdx = changedDoc ? -1 : FindImposeLayerById(&layers, itemId);
+    if (!run) PickDefaultImposeLayers(&layers, &dieIdx, &itemIdx);
+    const ImposeLayerInfo *die = dieIdx < 0 ? NULL : &layers.entries[dieIdx];
+    const ImposeLayerInfo *item = itemIdx < 0 ? NULL : &layers.entries[itemIdx];
+    if (run) {
+        const char *issue = NULL;
+        if (!die || !item) issue = layerChanged;
+        else if (layers.count < 2) issue = "至少需要两个图层，单图层文档请切到「按对象」。";
+        else if (die == item) issue = "刀线和拼版对象请选择不同的图层。";
+        else if (!die->visible) issue = "刀线图层已隐藏，请换一层或显示该图层。";
+        else if (!item->visible) issue = "对象图层已隐藏，请换一层或显示该图层。";
+        else if (item->isTemplate) issue = "模板图层不能作为对象图层。";
+        else if (!item->editable) issue = "对象图层已锁定，请换一层或解锁该图层。";
+        if (issue) {
+            error = issue;
+            goto done;
+        }
+    }
+    if (die && item && die != item) {
+        if (!CollectLayerDieCuts(die, &dieCuts) || !CollectImposeLayerArts(item, 1, &items)) goto done;
+        RemoveImposeOverlap(&items, &dieCuts);
+    }
+    error = NULL;
+    if (!run) WriteImposeStatus(out, &layers, die, item, &dieCuts, &items, 0,
+        g_imposePickedDies.count, g_imposePickedItems.count);
+    else if (!dieCuts.count) error = "刀线图层没有可用格位。";
+    else if (!items.count) error = "对象图层没有可用的拼版对象。";
+    else HandleImposeRun(req, out, &dieCuts, &items);
+
+done:
+    if (error) {
+        SbAppend(out, "{\"ok\":false,\"error\":");
+        SbAppendJsonStr(out, error);
+        SbAppend(out, "}");
+    }
+    ArtVecFree(&selection);
+    ArtVecFree(&dieCuts);
+    ArtVecFree(&items);
+    free(layers.entries);
+}
+
 /* ---------------- WM_COPYDATA 总入口 (运行于 Illustrator 主线程) ---------------- */
 
 YUNLI_NATIVE_API int __cdecl YunLiNativeHandleCopyData(const COPYDATASTRUCT *cds)
@@ -2954,6 +4345,13 @@ YUNLI_NATIVE_API int __cdecl YunLiNativeHandleCopyData(const COPYDATASTRUCT *cds
         else if (strcmp(action, "splitRun") == 0)          HandleSplitRun(reqJson, &out);
         else if (strcmp(action, "batchMaskInspect") == 0)  HandleBatchMaskInspect(reqJson, &out);
         else if (strcmp(action, "batchMaskRun") == 0)      HandleBatchMaskRun(reqJson, &out);
+        else if (strcmp(action, "batchMaskAutoInspect") == 0) HandleBatchMaskAutoInspect(reqJson, &out);
+        else if (strcmp(action, "batchMaskAutoRun") == 0)  HandleBatchMaskAutoRun(reqJson, &out);
+        else if (strcmp(action, "imposeStatus") == 0 || strcmp(action, "imposeRun") == 0 ||
+                 strcmp(action, "imposePickDies") == 0 || strcmp(action, "imposePickItems") == 0 ||
+                 strcmp(action, "imposeClearObject") == 0) {
+            HandleImpose(action, reqJson, &out);
+        }
         else if (strcmp(action, "spotSelectInspect") == 0) HandleSpotSelectInspect(&out);
         else if (strcmp(action, "spotSelectRun") == 0)     HandleSpotSelectRun(reqJson, &out);
         else SbAppend(&out, "{\"ok\":false,\"error\":\"不支持的原生操作。\"}");
