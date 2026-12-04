@@ -568,7 +568,12 @@
   var imposeSelected = { dieLayerId: "", itemLayerId: "" };
   var imposeState = {};
   var imposeBusy = false;
-  var imposeReqSeq = 0;
+  var imposeRefreshQueued = false;
+  var imposeSelTimer = null;
+  var imposeRecommendation = null;
+  var imposeManual = { fill: false, rotation: false };
+  var imposeFill = $("im-fill");
+  var imposeRotate = $("im-rotate");
   $("im-refresh").appendChild(YunLiUI.icon("refresh"));
 
   function setImposePlacement(button, focus) {
@@ -641,10 +646,13 @@
     if (imposeMode === "object") {
       var dieCount = imposeState.dieCount;
       var itemCount = imposeState.itemCount;
-      if (!dieCount && !itemCount) return { text: "请先在画布中分别选中刀线和图稿，点击下方按钮设置。", tone: "" };
-      if (!dieCount) return { text: "已设拼版对象 " + itemCount + " 个，请选中刀线并点击「设为刀线格位」。", tone: "" };
-      if (!itemCount) return { text: "已设刀线 " + dieCount + " 格，请选中图稿并点击「设为拼版对象」。", tone: "" };
-      return null;
+      if (!dieCount) return { text: itemCount ? "已固定拼版对象。请选中刀线，再点击「识别刀线」。" :
+        "请在画布中选中刀线，再点击「识别刀线」。", tone: "" };
+      if (imposeState.selectionIsResult && imposeState.objectSource !== "manual") {
+        return { text: "请选中下一批图稿，或点击「识别对象」固定当前选区。", tone: "" };
+      }
+      if (!itemCount) return { text: "已识别刀线。选中图稿后将自动识别对象。", tone: "" };
+      return imposeFillIssue();
     }
     var text = "";
     if (layers.length < 2) text = "至少需要两个图层，单图层文档请切到「按对象」。";
@@ -655,7 +663,59 @@
     else if (imposeState.itemLocked) text = "对象图层已锁定，请换一层或解锁该图层。";
     else if (!imposeState.dieCount) text = "刀线图层没有可用格位。";
     else if (!imposeState.itemCount) text = "对象图层没有可用的拼版对象。";
-    return text ? { text: text, tone: "err" } : null;
+    return text ? { text: text, tone: "err" } : imposeFillIssue();
+  }
+
+  function imposeFillIssue() {
+    if (imposeFill.value === "row_repeat" && !imposeState.regularGrid) {
+      return { text: "整行复排需要规则的矩形格位，请调整填充规则。", tone: "err" };
+    }
+    return null;
+  }
+
+  function recommendImpose() {
+    var slots = imposeState.dieCount;
+    var items = imposeState.itemCount;
+    if (!slots || !items || imposeState.selectionIsResult) return null;
+
+    var fill = "once";
+    if (items < slots) {
+      var vertical = $("im-order").value.charAt(0) === "v";
+      var bandSize = vertical ? imposeState.rows : imposeState.cols;
+      var bands = vertical ? imposeState.cols : imposeState.rows;
+      var groups = bandSize > 0 ? Math.ceil(items / bandSize) : 0;
+      if (items === 1) fill = "cycle";
+      else if (slots - items <= 2) fill = "tail";
+      else if (imposeState.regularGrid && groups >= 2 && bands >= groups * 2 && bands % groups === 0) fill = "row_repeat";
+      else if (slots % items === 0) fill = "group";
+      else fill = "cycle";
+    }
+    var slotOrientation = imposeState.slotOrientation;
+    var itemOrientation = imposeState.itemOrientation;
+    var rotation = slotOrientation && itemOrientation && slotOrientation !== itemOrientation ? "auto" : "0";
+    return { fill: fill, rotation: rotation };
+  }
+
+  function refreshImposeRecommendation() {
+    imposeRecommendation = recommendImpose();
+    if (!imposeRecommendation) return;
+    if (!imposeManual.fill) imposeFill.value = imposeRecommendation.fill;
+    if (!imposeManual.rotation) imposeRotate.value = imposeRecommendation.rotation;
+  }
+
+  function paintImposeRecommendation() {
+    var changes = [];
+    if (imposeRecommendation) {
+      if (imposeRecommendation.fill !== imposeFill.value) {
+        changes.push(imposeFill.querySelector('[value="' + imposeRecommendation.fill + '"]').textContent);
+      }
+      if (imposeRecommendation.rotation !== imposeRotate.value) {
+        changes.push(imposeRotate.querySelector('[value="' + imposeRecommendation.rotation + '"]').textContent);
+      }
+    }
+    $("im-recommendation").hidden = !changes.length;
+    $("im-recommendation-text").textContent = changes.length ? "推荐：" + changes.join(" · ") : "";
+    $("im-apply-recommendation").disabled = imposeBusy;
   }
 
   function paintImposeState() {
@@ -674,8 +734,13 @@
       $("im-die-layer").disabled = unavailable;
       $("im-item-layer").disabled = unavailable;
     } else {
-      $("im-obj-meta").textContent = summary;
-      $("im-clear-object").hidden = !dieCount && !itemCount;
+      var hasSources = dieCount > 0 || itemCount > 0;
+      $("im-die-count").textContent = dieCount + "格";
+      $("im-item-count").textContent = itemCount + "个";
+      var sourceHint = imposeState.objectSource === "manual" ? "固定对象" : "跟随选区";
+      $("im-obj-meta").textContent = grid ? grid.slice(1, -1) + " · " + sourceHint : sourceHint;
+      $("im-obj-rule").hidden = !hasSources;
+      $("im-obj-summary").hidden = !hasSources;
       $("im-clear-object").disabled = unavailable;
       $("im-pick-dies").disabled = unavailable;
       $("im-pick-items").disabled = unavailable;
@@ -683,31 +748,49 @@
     imposeModes.forEach(function (mode) { $("im-tab-" + mode).disabled = imposeBusy; });
     $("im-refresh").disabled = imposeBusy;
     $("im-run").disabled = imposeBusy || Boolean(imposeIssue());
+    paintImposeRecommendation();
   }
 
   function applyImposeState(data) {
+    var previous = imposeState;
     imposeState = data;
     if (imposeMode === "layer") {
       if (data.layers) {
         imposeSelected.dieLayerId = data.dieLayerId || "";
         imposeSelected.itemLayerId = data.itemLayerId || "";
       }
-      fillImposeLayers($("im-die-layer"), data.dieLayerId || "", false);
-      fillImposeLayers($("im-item-layer"), data.itemLayerId || "", true);
+      if (previous.dieLayerId !== data.dieLayerId || previous.itemLayerId !== data.itemLayerId ||
+          JSON.stringify(previous.layers) !== JSON.stringify(data.layers)) {
+        fillImposeLayers($("im-die-layer"), data.dieLayerId || "", false);
+        fillImposeLayers($("im-item-layer"), data.itemLayerId || "", true);
+      }
     }
+    refreshImposeRecommendation();
   }
 
-  function requestImpose(action, payload) {
-    if (imposeBusy) return;
-    var seq = ++imposeReqSeq;
+  function showImposeStatus(ready) {
+    var issue = imposeIssue();
+    setStatus("im-status", issue ? issue.text : ready || "可以开始拼版。", issue ? issue.tone : "ok");
+  }
+
+  function requestImpose(action, payload, quiet) {
+    if (imposeBusy) {
+      if (action === "imposeStatus") imposeRefreshQueued = true;
+      return;
+    }
+    var previous = imposeState;
     var running = action === "imposeRun";
     var source = { sourceMode: imposeMode };
     if (imposeMode === "layer") Object.assign(source, imposeSelected);
     imposeBusy = true;
     paintImposeState();
-    setStatus("im-status", running ? "正在拼版…" : "正在读取拼版来源…", "");
+    if (!quiet) setStatus("im-status", running ? "正在拼版…" : "正在读取拼版来源…", "");
+    function refreshAfterRun() {
+      return YunLiTool.request("imposeStatus", source).then(applyImposeState, function () {
+        applyImposeState({});
+      });
+    }
     return YunLiTool.request(action, Object.assign({}, source, payload)).then(function (data) {
-      if (!running && seq !== imposeReqSeq) return;
       if (running) {
         var detail = [];
         if (data.moved) detail.push("移动 " + data.moved + " 个");
@@ -715,28 +798,26 @@
         if (data.emptySlots) detail.push("留空 " + data.emptySlots + " 格");
         if (data.unusedItems) detail.push("剩余 " + data.unusedItems + " 个对象");
         var time = typeof data.elapsedMs === "number" ? "（" + (data.elapsedMs / 1000).toFixed(2) + "s）" : "";
-        setStatus("im-status", "已拼 " + data.placed + " 格 · " + detail.join("，") + time, "ok");
-      } else {
-        applyImposeState(data);
-        var issue = imposeIssue();
-        var ready = action === "imposePickDies" ? "已设刀线格位（" + data.dieCount + " 格），可以开始拼版。" :
-          action === "imposePickItems" ? "已设为拼版对象（" + data.itemCount + " 个），可以开始拼版。" : "可以开始拼版。";
-        setStatus("im-status", issue ? issue.text : ready, issue ? issue.tone : "ok");
+        return refreshAfterRun().then(function () {
+          setStatus("im-status", "已拼 " + data.placed + " 格 · " + detail.join("，") + time, "ok");
+        });
       }
+      applyImposeState(data);
+      if (quiet && JSON.stringify(previous) === JSON.stringify(data)) return;
+      var ready = action === "imposePickDies" ? "已识别刀线，可以开始拼版。" :
+        action === "imposePickItems" ? "已固定拼版对象，可以开始拼版。" : "";
+      showImposeStatus(ready);
     }).catch(function (error) {
-      if (!running && seq !== imposeReqSeq) return;
       setStatus("im-status", error.message, "err");
-      if (!running) {
-        if (action === "imposeStatus") applyImposeState({});
-        return;
-      }
-      return YunLiTool.request("imposeStatus", source).then(applyImposeState, function () {
-        applyImposeState({});
-      });
+      if (running) return refreshAfterRun();
+      if (action === "imposeStatus") applyImposeState({});
     }).finally(function () {
-      if (seq !== imposeReqSeq) return;
       imposeBusy = false;
       paintImposeState();
+      if (imposeRefreshQueued) {
+        imposeRefreshQueued = false;
+        if (YunLiUI.route() === "impose") requestImpose("imposeStatus", null, true);
+      }
     });
   }
 
@@ -746,6 +827,26 @@
   $("im-pick-items").addEventListener("click", function () { requestImpose("imposePickItems"); });
   $("im-clear-object").addEventListener("click", function () { requestImpose("imposeClearObject"); });
   $("im-refresh").addEventListener("click", function () { requestImpose("imposeStatus"); });
+  imposeFill.addEventListener("change", function () {
+    imposeManual.fill = true;
+    paintImposeState();
+    showImposeStatus();
+  });
+  imposeRotate.addEventListener("change", function () {
+    imposeManual.rotation = true;
+    paintImposeRecommendation();
+  });
+  $("im-order").addEventListener("change", function () {
+    refreshImposeRecommendation();
+    paintImposeState();
+  });
+  $("im-apply-recommendation").addEventListener("click", function () {
+    imposeManual.fill = false;
+    imposeManual.rotation = false;
+    refreshImposeRecommendation();
+    paintImposeState();
+    showImposeStatus();
+  });
   $("im-run").addEventListener("click", function () {
     requestImpose("imposeRun", {
       placement: imposePlacement.dataset.value,
@@ -758,8 +859,15 @@
 
   // 监听 Illustrator 选区实时变化：切换选中对象时自动识别，无需手动点刷新
   window.addEventListener("yunli:selectionChanged", function () {
-    if (splitBusy || batchMaskBusy || spotSelectBusy || Date.now() < ignoreSelUntil) return;
     var current = YunLiUI.route();
+    if (current === "impose") {
+      clearTimeout(imposeSelTimer);
+      imposeSelTimer = setTimeout(function () {
+        if (YunLiUI.route() === "impose") requestImpose("imposeStatus", null, true);
+      }, 180);
+      return;
+    }
+    if (splitBusy || batchMaskBusy || spotSelectBusy || Date.now() < ignoreSelUntil) return;
     if (current !== "split" && current !== "batchmask" && current !== "spotselect") return;
     if (selTimer) clearTimeout(selTimer);
     selTimer = setTimeout(function () {

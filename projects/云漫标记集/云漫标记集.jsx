@@ -1158,7 +1158,8 @@ ok.onClick = function() {
 	    return true;
 	}
 	var myReturn = false;
-	if ($.global.YUNLI_MARKS) {
+	var runningInYunLi = !!$.global.YUNLI_MARKS;
+	if (runningInYunLi) {
 	    var yunliMarksPayload = $.global.YUNLI_MARKS;
 	    $.global.YUNLI_MARKS = null;
 	    myReturn = applyYunLiMarks(yunliMarksPayload);
@@ -1167,6 +1168,7 @@ ok.onClick = function() {
 	    myReturn = dialog.show();
 	}
 var activeDocumentForRun = null;
+var printMarkNotePrefix = "com.yunli.tools.print-marks/v1\n";
 var originalActiveLayer = null;
 var originalActiveArtboardIndex = -1;
 var documentContextReady = false;
@@ -1186,7 +1188,6 @@ try {
 }
 if (myReturn == true && documentContextReady) {
     doc = activeDocumentForRun;
-    var aiver = app.version;
     var pointTomm = 2.83464566929134;
     var markArea = validatedInputs.markAreaMM * pointTomm; // 用户输入的大小
     var markOffset = direction.value
@@ -1238,79 +1239,51 @@ if (myReturn == true && documentContextReady) {
     documentColorSpace = doc.documentColorSpace;
 
     var markLayerName = "标记图层";
+    var whiteLayerName = "白墨层";
     var markLayer = getLayerByName(markLayerName);
-    var layerWriteIssue = getLayerWriteIssue(markLayer);
-    if (!layerWriteIssue && whiteInkLayer.value && hotStampingMark.value) {
-        layerWriteIssue = getLayerWriteIssue(getLayerByName("白墨层"));
-    }
-    if (!layerWriteIssue && !markLayer) {
-        markLayer = doc.layers.add();
-        markLayer.name = markLayerName;
-    }
-    if (layerWriteIssue) {
-        alert(layerWriteIssue + "\n请先显示并解锁该图层后重试。", "无法生成标记");
-    }
+    var whiteLayer = getLayerByName(whiteLayerName);
+    var processColors;
+    var docName;
+    var markRun = { createdGroups: [], createdLayers: [], resizedArtboards: [], hiddenGroups: [], newWhiteSpot: null };
+    var runSucceeded = false;
 
     try {
-        if (!layerWriteIssue) {
-            doc.activeLayer = markLayer;
+        var selectedObjects = doc.selection;
+        var targets = getPrintMarkTargets(selectedObjects);
+        var generateWhiteInk = targets[0].scope.kind === "artboard" && whiteInkLayer.value && hotStampingMark.value;
+        collectPreviousPrintMarks(markLayer, "marks", targets);
+        collectPreviousPrintMarks(whiteLayer, "white", targets);
+        assertPrintMarkLayerWritable(markLayer);
+        if (generateWhiteInk) assertPrintMarkLayerWritable(whiteLayer);
+        assertPreviousPrintMarksWritable(targets);
 
-            // 获取文档中的套版色
-            var processColors = doc.swatches[1].color;
-
-            if (doc.selection.length > 0) {
-                currentLayoutContext = "选中对象";
-                var obj = doc.selection;
-                var selVB = getBounds(obj);
-                var docName = "文件名: " + getDisplayFileName();
-                left = selVB[0]; //左
-                top = selVB[1]; // 上
-                right = selVB[2]; // 右
-                bottom = selVB[3]; // 下
-                pw = selVB[2] - selVB[0];
-                ph = selVB[1] - selVB[3];
-                x = selVB[0];
-                y = selVB[3];
-                for (var i = 0; i < obj.length; i++) {
-                    obj[i].selected = false;
-                }
-                main();
-            } else if (aiver.slice(0, 2) >= 14) {
-                var ab = doc.artboards.length - 1;
-                if (ab >= 49) {
-                    alert("注意:页面数量超过 50 时需要较多的内存与较长的运行时间，请耐心等候。\n当出现 \"PARM\"错误时，请关掉一些不用的软件以释放可用内存！", "提示");
-                }
-                for (var j = 0; j <= ab; j++) {
-                    var artboard = doc.artboards[j];
-                    doc.artboards.setActiveArtboardIndex(j);
-                    var rect = artboard.artboardRect;
-                    var artboardnumber = doc.artboards.getActiveArtboardIndex() + 1;
-                    currentLayoutContext = "画板 " + artboardnumber;
-                    var docName = "文件名: " + getDisplayFileName() + "  页码: " + doc.artboards.length + "-" + artboardnumber;
-                    left = rect[0]; //左
-                    top = rect[1]; // 上
-                    right = rect[2]; // 右
-                    bottom = rect[3]; // 下
-                    // 多画板必须使用当前画板自身尺寸。
-                    // doc.width/doc.height 在多画板文档中并不可靠，且前一个画板扩展后可能影响后续页面的布局判断。
-                    pw = right - left;
-                    ph = top - bottom;
-                    x = left;
-                    y = bottom;
-                    main();
-                }
-            } else {
-                currentLayoutContext = "当前画板";
-                pw = doc.width;
-                ph = doc.height;
-                var docName = "文件名: " + getDisplayFileName();
-                main();
-            }
-
-            showLayoutWarnings();
+        if (!markLayer) markLayer = addPrintMarkLayer(markLayerName, markRun);
+        if (generateWhiteInk && !whiteLayer) {
+            whiteLayer = addPrintMarkLayer(whiteLayerName, markRun);
+            whiteLayer.blendingMode = BlendModes.DARKEN;
         }
+        doc.activeLayer = markLayer;
+        processColors = doc.swatches[1].color;
+
+        if (targets.length >= 50) {
+            alert("注意:页面数量超过 50 时需要较多的内存与较长的运行时间，请耐心等候。\n当出现 \"PARM\"错误时，请关掉一些不用的软件以释放可用内存！", "提示");
+        }
+        for (var j = 0; j < targets.length; j++) {
+            generatePrintMarks(targets[j], markRun);
+        }
+        stagePreviousPrintMarks(targets, markRun);
+        runSucceeded = true;
+    } catch (e) {
+        rollbackPrintMarkRun(markRun);
+        if (runningInYunLi) throw e;
+        alert(e.message || String(e), "无法生成标记");
     } finally {
         restoreDocumentContext(doc, originalActiveLayer, originalActiveArtboardIndex);
+    }
+
+    if (runSucceeded) {
+        removeReplacedPrintMarks(markRun);
+        showLayoutWarnings();
     }
 
     params.lineWidthInputEnabled = lineWidthInput.enabled;
@@ -1318,20 +1291,272 @@ if (myReturn == true && documentContextReady) {
     // 保存参数到本地文件
     saveStoredParams(storageFile, params);
 } else if (myReturn == true) {
+    if (runningInYunLi) throw new Error("当前没有可用文档，已取消生成。");
     alert("当前没有可用文档，已取消生成。", "错误");
 }
 
-function main() {
+// 画板不提供 UUID。记录名称和实测边界，名称重复且边界无法区分时保留旧组。
+function getPrintMarkTargets(selection) {
+    if (selection && selection.length > 0) {
+        var selectedBounds = getBounds(selection);
+        if (!isPrintMarkRect(selectedBounds, true)) throw new Error("当前选区没有可用的对象边界。");
+        var ids = [];
+        for (var i = 0; i < selection.length; i++) {
+            var id = getPrintMarkItemId(selection[i]);
+            if (!id) {
+                ids = [];
+                break;
+            }
+            ids.push(id);
+        }
+        return [{ scope: { kind: "selection", ids: ids.sort() }, before: selectedBounds, previous: [] }];
+    }
 
-    regGroup = doc.groupItems.add();
-    // 创建各边缘标记的组
-    topMarksGroup = markLayer.groupItems.add();
-    rightMarksGroup = markLayer.groupItems.add();
-    bottomMarksGroup = markLayer.groupItems.add();
-    leftMarksGroup = markLayer.groupItems.add();
-    cornerMarkGroup = markLayer.groupItems.add();
-    textGroup = markLayer.groupItems.add();
-    alignmentLineGroup = markLayer.groupItems.add();
+    var targets = [];
+    var artboards = doc.artboards;
+    for (var j = 0; j < artboards.length; j++) {
+        var board = artboards[j];
+        var name = String(board.name);
+        var uniqueName = !!name;
+        for (var k = 0; uniqueName && k < artboards.length; k++) {
+            if (k !== j && String(artboards[k].name) === name) uniqueName = false;
+        }
+        targets.push({
+            index: j, artboard: board, before: board.artboardRect,
+            scope: { kind: "artboard", name: name, uniqueName: uniqueName }, previous: []
+        });
+    }
+    if (!targets.length) throw new Error("当前文档没有可用画板。");
+    return targets;
+}
+
+function getPrintMarkItemId(item) {
+    try { return item.uuid ? String(item.uuid) : ""; } catch (e) { return ""; }
+}
+
+function isPrintMarkRect(bounds, allowLine) {
+    if (!bounds || bounds.length !== 4) return false;
+    for (var i = 0; i < 4; i++) {
+        if (typeof bounds[i] !== "number" || !isFinite(bounds[i])) return false;
+    }
+    return allowLine ? bounds[2] >= bounds[0] && bounds[1] >= bounds[3]
+        : bounds[2] > bounds[0] && bounds[1] > bounds[3];
+}
+
+function samePrintMarkRect(a, b) {
+    for (var i = 0; i < 4; i++) {
+        if (Math.abs(a[i] - b[i]) > 0.01) return false;
+    }
+    return true;
+}
+
+function findPreviousPrintMarkTarget(record, targets) {
+    var scope = record.scope;
+    if (scope.kind === "selection") {
+        var current = targets[0].scope;
+        if (current.kind !== "selection" || current.ids.length === 0
+            || current.ids.length !== scope.ids.length) return null;
+        for (var j = 0; j < current.ids.length; j++) {
+            if (current.ids[j] !== scope.ids[j]) return null;
+        }
+        return targets[0];
+    }
+
+    var nameMatch = null;
+    var boundsMatch = null;
+    var exactMatch = null;
+    var boundsCount = 0;
+    var exactCount = 0;
+    for (var i = 0; i < targets.length; i++) {
+        var target = targets[i];
+        if (target.scope.kind !== "artboard") continue;
+        var sameName = target.scope.name === scope.name;
+        if (sameName && scope.uniqueName && target.scope.uniqueName) nameMatch = target;
+        if (samePrintMarkRect(target.before, scope.applied) || samePrintMarkRect(target.before, scope.base)) {
+            boundsMatch = target;
+            boundsCount++;
+            if (sameName) {
+                exactMatch = target;
+                exactCount++;
+            }
+        }
+    }
+    if (exactCount === 1) return exactMatch;
+    if (nameMatch) return nameMatch;
+    return boundsCount === 1 ? boundsMatch : null;
+}
+
+function readPrintMarkNote(group, role) {
+    var note = group.note || "";
+    if (note.indexOf(printMarkNotePrefix) !== 0) return null;
+    try {
+        var record = JSON.parse(note.substring(printMarkNotePrefix.length));
+        if (!record || record.role !== role || !record.scope) return null;
+        // 复制生成组时，Illustrator 会复制备注，但不会沿用源对象 UUID。
+        if (record.id && record.id !== getPrintMarkItemId(group)) return null;
+        var scope = record.scope;
+        if (scope.kind === "artboard" && typeof scope.name === "string"
+            && isPrintMarkRect(scope.base) && isPrintMarkRect(scope.applied)) return record;
+        if (scope.kind === "selection" && scope.ids instanceof Array && scope.ids.length > 0) return record;
+    } catch (e) {}
+    return null;
+}
+
+function collectPreviousPrintMarks(layer, role, targets) {
+    if (!layer) return;
+    for (var i = 0; i < layer.groupItems.length; i++) {
+        var group = layer.groupItems[i];
+        if (group.parent !== layer) continue;
+        var record = readPrintMarkNote(group, role);
+        if (!record) continue;
+        var target = findPreviousPrintMarkTarget(record, targets);
+        if (target) target.previous.push({ group: group, layer: layer, role: role, scope: record.scope });
+    }
+}
+
+function assertPrintMarkLayerWritable(layer) {
+    var issue = getLayerWriteIssue(layer);
+    if (issue) throw new Error(issue + "\n请先显示并解锁该图层后重试。");
+}
+
+function assertPreviousPrintMarksWritable(targets) {
+    for (var i = 0; i < targets.length; i++) {
+        var previous = targets[i].previous;
+        for (var j = 0; j < previous.length; j++) {
+            assertPrintMarkLayerWritable(previous[j].layer);
+            if (previous[j].group.locked) throw new Error("旧印刷标记组已锁定，请先解锁后重试。");
+        }
+    }
+}
+
+function addPrintMarkLayer(name, run) {
+    var layer = doc.layers.add();
+    run.createdLayers.push(layer);
+    layer.name = name;
+    return layer;
+}
+
+function addPrintMarkGroup(layer, name, run) {
+    var group = layer.groupItems.add();
+    run.createdGroups.push(group);
+    group.name = name;
+    return group;
+}
+
+function writePrintMarkNote(group, scope, role) {
+    group.note = printMarkNotePrefix + JSON.stringify({ role: role, id: getPrintMarkItemId(group), scope: scope });
+    if (!readPrintMarkNote(group, role) && (scope.kind !== "selection" || scope.ids.length > 0)) {
+        throw new Error("无法保存印刷标记的归属信息。");
+    }
+}
+
+function getPrintMarkBase(target) {
+    var hiddenBase = null;
+    for (var i = 0; i < target.previous.length; i++) {
+        var old = target.previous[i];
+        if (old.role !== "marks" || !samePrintMarkRect(target.before, old.scope.applied)) continue;
+        if (!old.group.hidden) return old.scope.base;
+        if (!hiddenBase) hiddenBase = old.scope.base;
+    }
+    return hiddenBase || target.before;
+}
+
+function generatePrintMarks(target, run) {
+    var scope = target.scope;
+    var base = target.before;
+    var scopeLabel = "选中对象";
+    docName = "文件名: " + getDisplayFileName();
+    if (target.artboard) {
+        doc.artboards.setActiveArtboardIndex(target.index);
+        scopeLabel = "画板 " + (target.index + 1);
+        docName += "  页码: " + doc.artboards.length + "-" + (target.index + 1);
+        base = getPrintMarkBase(target);
+    }
+    currentLayoutContext = scopeLabel;
+    left = x = base[0];
+    top = base[1];
+    right = base[2];
+    bottom = y = base[3];
+    pw = right - left;
+    ph = top - bottom;
+
+    var markGroup = addPrintMarkGroup(markLayer, "印刷标记 · " + scopeLabel, run);
+    main(markGroup);
+    var whiteGroup = null;
+    if (generateWhiteInk) {
+        whiteGroup = addPrintMarkGroup(whiteLayer, "冷烫白底 · " + scopeLabel, run);
+        createBorderRectanglesInsideArtboard(whiteGroup, run);
+    }
+
+    if (target.artboard) {
+        scope.base = base;
+        scope.applied = target.before.slice(0);
+        if (AdaptiveArtboard.value) {
+            var pad = markOffset + markArea;
+            var expanded = [left - pad, top + pad, right + pad, bottom - pad];
+            if (!samePrintMarkRect(target.before, expanded)) {
+                run.resizedArtboards.push(target);
+                target.artboard.artboardRect = expanded;
+                scope.applied = target.artboard.artboardRect;
+            }
+        }
+    }
+    writePrintMarkNote(markGroup, scope, "marks");
+    if (whiteGroup) writePrintMarkNote(whiteGroup, scope, "white");
+}
+
+function stagePreviousPrintMarks(targets, run) {
+    for (var i = 0; i < targets.length; i++) {
+        var previous = targets[i].previous;
+        for (var j = 0; j < previous.length; j++) {
+            var group = previous[j].group;
+            var wasHidden = group.hidden;
+            run.hiddenGroups.push({ group: group, wasHidden: wasHidden });
+            if (!wasHidden) group.hidden = true;
+        }
+    }
+}
+
+function removeReplacedPrintMarks(run) {
+    for (var i = 0; i < run.hiddenGroups.length; i++) {
+        // 若宿主拒绝删除，旧组保持隐藏，下一次执行仍可按归属清理。
+        removePrintMarkItem(run.hiddenGroups[i].group, "已隐藏的旧印刷标记");
+    }
+}
+
+function removePrintMarkItem(item, label) {
+    try { item.remove(); } catch (e) { logRuntimeWarning("无法移除" + label + "：" + e.message); }
+}
+
+function rollbackPrintMarkRun(run) {
+    for (var i = run.hiddenGroups.length - 1; i >= 0; i--) {
+        var state = run.hiddenGroups[i];
+        try { state.group.hidden = state.wasHidden; }
+        catch (e) { logRuntimeWarning("无法恢复旧印刷标记显示状态：" + e.message); }
+    }
+    for (var j = run.resizedArtboards.length - 1; j >= 0; j--) {
+        var target = run.resizedArtboards[j];
+        try { target.artboard.artboardRect = target.before; }
+        catch (e) { logRuntimeWarning("无法恢复画板尺寸：" + e.message); }
+    }
+    for (var k = run.createdGroups.length - 1; k >= 0; k--) {
+        removePrintMarkItem(run.createdGroups[k], "本轮生成组");
+    }
+    for (var m = run.createdLayers.length - 1; m >= 0; m--) {
+        removePrintMarkItem(run.createdLayers[m], "本轮生成图层");
+    }
+    if (run.newWhiteSpot) removePrintMarkItem(run.newWhiteSpot, "本轮建立的白墨专色");
+}
+
+function main(markGroup) {
+    regGroup = markGroup.groupItems.add();
+    topMarksGroup = markGroup.groupItems.add();
+    rightMarksGroup = markGroup.groupItems.add();
+    bottomMarksGroup = markGroup.groupItems.add();
+    leftMarksGroup = markGroup.groupItems.add();
+    cornerMarkGroup = markGroup.groupItems.add();
+    textGroup = markGroup.groupItems.add();
+    alignmentLineGroup = markGroup.groupItems.add();
 
     if (hotStampingMark.value) {
         createMark();
@@ -1370,19 +1595,6 @@ function main() {
         }
     }
     
-    if (whiteInkLayer.value && hotStampingMark.value) {
-        var layerName = "白墨层";
-        var newLayer = getLayerByName(layerName);
-        if (!newLayer) {
-            newLayer = doc.layers.add();
-            newLayer.name = layerName;
-        }
-        newLayer.blendingMode = BlendModes.DARKEN; // 设置图层混合模式为变暗
-        var rectangleGroup = newLayer.groupItems.add();
-        // 创建白底
-        createBorderRectanglesInsideArtboard(rectangleGroup);
-    }
-
     if (Bisector.value) {
         bisector();
     }
@@ -1399,20 +1611,6 @@ function main() {
     if (PrintingColorSeparation.value) {
         colorname();
     }
-    if (AdaptiveArtboard.value) {
-        // 画板扩展只由标记最外缘决定；白墨始终限制在标记区域内，不参与尺寸计算。
-        rect[0] -= markOffset + markArea; // 左边
-        rect[3] -= markOffset + markArea; // 下边
-        rect[1] += markOffset + markArea; // 上边
-        rect[2] += markOffset + markArea; // 右边
-        // 设置新的画板尺寸
-        artboard.artboardRect = rect;
-        // 当前 main() 后续仍以本页为基准，避免多画板时 doc.width/doc.height 污染下一步判断。
-        pw = rect[2] - rect[0];
-        ph = rect[1] - rect[3];
-        modifyTextFrame(textGroup, "dimensionInformationText", pagesize());
-    }
-
 }
 
 // 创建识别标识：四边都生成；中点留给角线，向两边每 30mm 铺一颗，距扩展后边角不足 30mm 则停
@@ -1863,7 +2061,7 @@ function bisector() {
     }
 }
 // 创建标识白墨底色
-function createBorderRectanglesInsideArtboard(rectangleGroup) {
+function createBorderRectanglesInsideArtboard(rectangleGroup, markRun) {
 
     // 颜色名称
     var spotColorName = "White";
@@ -1874,6 +2072,7 @@ function createBorderRectanglesInsideArtboard(rectangleGroup) {
     } else {
         // 定义一个新的专色
         whiteInkSpot = doc.spots.add();
+        markRun.newWhiteSpot = whiteInkSpot;
         whiteInkSpot.name = spotColorName;
         // 设置专色类型
         whiteInkSpot.colorType = ColorModel.SPOT;
@@ -3311,18 +3510,6 @@ function createCMYKColor(c, m, y, k) {
     color.yellow = y;
     color.black = k;
     return color;
-}
-// 修改文字内容
-function modifyTextFrame(group, textName, newText) {
-    if (group.textFrames.length > 0) {
-        for (var i = 0; i < group.textFrames.length; i++) {
-            var textFrame = group.textFrames[i];
-            if (textFrame.name === textName) {
-                textFrame.contents = newText;
-                break;
-            }
-        }
-    }
 }
 // 判断专色是否存在的函数
 function spotColorExists(name) {

@@ -5,8 +5,8 @@
 <meta name="viewport" content="width=device-width,initial-scale=1">
 <meta http-equiv="Content-Security-Policy" content="default-src 'self'; img-src 'self' data:; style-src 'self'; script-src 'self' 'wasm-unsafe-eval'; worker-src 'self' blob:; connect-src 'self'; object-src 'none'">
 <title>YunLi 工具箱</title>
-<link rel="stylesheet" href="style.css?v=49">
-<link rel="stylesheet" href="font/style.css?v=49">
+<link rel="stylesheet" href="style.css?v=51">
+<link rel="stylesheet" href="font/style.css?v=51">
 <script src="js/theme-boot.js"></script>
 </head>
 <body>
@@ -31,7 +31,10 @@
   <div class="page-scroll">
     <header class="page-heading"><h1 id="marks-title">印刷标记</h1></header>
     <div class="sheet">
-      <p id="marks-status" class="status" role="status" aria-live="polite">正在读取文档…</p>
+      <div class="export-context">
+        <p id="marks-status" class="status" role="status" aria-live="polite">正在读取文档…</p>
+        <button id="mk-refresh" class="icon-button" type="button" aria-label="刷新文档状态" title="刷新文档状态"></button>
+      </div>
       <div id="mark-sections" class="adaptive-sections">
         <section class="zone mark-pane" id="mk-basic">
           <h2>标记参数</h2>
@@ -331,17 +334,17 @@
       <div id="im-panel-object" role="tabpanel" aria-labelledby="im-tab-object" hidden>
         <section class="zone impose-params-zone" aria-label="按对象选择">
           <div class="export-param-list">
-            <div class="field export-param-row"><span class="param-label">刀线格位</span>
-              <button id="im-pick-dies" class="secondary impose-pick-btn" type="button" title="将画布当前选中的刀线或刀线组设为拼版格位" disabled>设为刀线格位</button>
+            <div class="field export-param-row"><span class="param-label">刀线格位 <span id="im-die-count" class="impose-count hint">0格</span></span>
+              <button id="im-pick-dies" class="secondary impose-pick-btn" type="button" title="识别画布选区中的刀线格位" disabled>识别刀线</button>
             </div>
-            <div class="field export-param-row"><span class="param-label">拼版对象</span>
-              <button id="im-pick-items" class="secondary impose-pick-btn" type="button" title="将画布当前选中的图稿对象设为拼版对象" disabled>设为拼版对象</button>
+            <div class="field export-param-row"><span class="param-label">拼版对象 <span id="im-item-count" class="impose-count hint">0个</span></span>
+              <button id="im-pick-items" class="secondary impose-pick-btn" type="button" title="固定画布选区中的拼版对象" disabled>识别对象</button>
             </div>
           </div>
-          <div class="rule"></div>
-          <div class="impose-meta-row">
-            <p id="im-obj-meta" class="hint split-meta">刀线 0 格 · 对象 0 个</p>
-            <button id="im-clear-object" class="link" type="button" hidden>清空</button>
+          <div id="im-obj-rule" class="rule" hidden></div>
+          <div id="im-obj-summary" class="impose-meta-row" hidden>
+            <p id="im-obj-meta" class="hint split-meta"></p>
+            <button id="im-clear-object" class="link" type="button">清空</button>
           </div>
         </section>
       </div>
@@ -363,7 +366,10 @@
             </select>
           </label>
           <label class="field export-param-row"><span class="param-label">填充规则</span>
-            <select id="im-fill"><option value="once">按序一对一</option><option value="cycle">循环铺满</option><option value="group">连续均分</option></select>
+            <select id="im-fill">
+              <option value="once">按序一对一</option><option value="cycle">循环铺满</option><option value="group">连续均分</option>
+              <option value="tail">末尾补齐</option><option value="row_repeat" title="按格位顺序逐行或逐列复排">整行复排</option>
+            </select>
           </label>
           <label class="field export-param-row"><span class="param-label">对象顺序</span>
             <select id="im-item-order"><option value="pos_h">画布横向</option><option value="pos_v">画布纵向</option><option value="layer">图层堆叠顺序</option></select>
@@ -371,6 +377,10 @@
           <label class="field export-param-row"><span class="param-label">旋转角度</span>
             <select id="im-rotate"><option value="0">保持原方向</option><option value="90">顺时针 90°</option><option value="180">旋转 180°</option><option value="270">逆时针 90°</option><option value="auto">自动贴合横竖</option></select>
           </label>
+        </div>
+        <div id="im-recommendation" class="impose-meta-row" hidden>
+          <p id="im-recommendation-text" class="hint split-meta"></p>
+          <button id="im-apply-recommendation" class="link" type="button">应用推荐</button>
         </div>
       </section>
     </div>
@@ -384,15 +394,15 @@
   <div id="preview-stage" class="preview-stage"><img id="preview-image" alt="画板内容" hidden></div>
   <div class="preview-foot"><span class="hint">画板内容预览</span><button id="preview-scale" class="secondary" type="button" disabled>原尺寸</button></div>
 </dialog>
-<script src="js/bridge.js?v=49"></script>
-<script src="js/tool-bridge.js?v=49"></script>
-<script src="js/nav.js?v=49"></script>
-<script src="js/update.js?v=49"></script>
-<script src="js/font-loader.js?v=49"></script>
-<script src="js/home.js?v=49"></script>
-<script src="js/export-preview.js?v=49"></script>
-<script src="js/tools.js?v=49"></script>
-<script src="js/pdf.js?v=49"></script>
-<script src="js/spot-tools.js?v=49"></script>
+<script src="js/bridge.js?v=51"></script>
+<script src="js/tool-bridge.js?v=51"></script>
+<script src="js/nav.js?v=51"></script>
+<script src="js/update.js?v=51"></script>
+<script src="js/font-loader.js?v=51"></script>
+<script src="js/home.js?v=51"></script>
+<script src="js/export-preview.js?v=51"></script>
+<script src="js/tools.js?v=51"></script>
+<script src="js/pdf.js?v=51"></script>
+<script src="js/spot-tools.js?v=51"></script>
 </body>
 </html>

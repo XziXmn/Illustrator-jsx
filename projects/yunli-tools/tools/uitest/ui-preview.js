@@ -4,6 +4,7 @@
   var listeners = [];
   var pickedImposeDies = 0;
   var pickedImposeItems = 0;
+  var manualImposeItems = false;
   var imposeLayers = [
     { id: "doc1:die", name: "刀线", visible: true, editable: false, depth: 0, dieCount: 20, rows: 4, cols: 5 },
     { id: "doc1:cards", name: "印刷（四色）", visible: true, editable: true, depth: 0, itemCount: 16 },
@@ -42,19 +43,30 @@
     }
     if (message.method === "tool") {
       var action = message.payload.action;
-      if (action === "inspect") return reply(message, {
-        name: "包装印刷项目-多画板与专色-UI验证示例.ai",
-        artboards: ["正面包装", "背面包装", "侧面包装", "长名称画板-工艺分色与白墨输出验证-04"],
-        layers: [
-          { index: 0, name: "印刷标记", visible: true, locked: false },
-          { index: 1, name: "四色图稿", visible: true, locked: false },
-          { index: 2, name: "烫金", visible: true, locked: false },
-          { index: 3, name: "局部UV", visible: false, locked: false },
-          { index: 4, name: "长名称工艺图层-用于验证窄窗省略与滚动表现", visible: true, locked: true }
-        ],
-        activeArtboard: 0,
-        spots: ["烫金", "白墨", "PANTONE 1205 C"], selection: 0, desktop: "C:\\UI-preview"
-      });
+      if (action === "inspect") {
+        var marksState = document.documentElement.getAttribute("data-ui-marks-state");
+        if (marksState === "empty") return reply(message, null, "请先打开文档。");
+        var spots = ["烫金", "白墨", "PANTONE 1205 C"];
+        if (marksState === "selected") spots.push("局部UV");
+        var exportDoc = document.documentElement.getAttribute("data-ui-export-doc");
+        var exportLayers = [
+          { name: "印刷标记", visible: true, locked: false },
+          { name: "四色图稿", visible: true, locked: false },
+          { name: "烫金", visible: true, locked: false },
+          { name: "局部UV", visible: false, locked: false },
+          { name: "长名称工艺图层-用于验证窄窗省略与滚动表现", visible: true, locked: true }
+        ];
+        if (exportDoc === "reordered") exportLayers.unshift(exportLayers.splice(1, 1)[0]);
+        if (exportDoc === "new-doc") exportLayers.push({ name: "纳米", visible: true, locked: false });
+        return reply(message, {
+          name: "包装印刷项目-多画板与专色-UI验证示例.ai",
+          documentPath: exportDoc === "new-doc" ? "C:\\B\\样稿.ai" : "C:\\A\\样稿.ai",
+          artboards: ["正面包装", "背面包装", "侧面包装", "长名称画板-工艺分色与白墨输出验证-04"],
+          layers: exportLayers.map(function (layer, index) { return Object.assign({ index: index }, layer); }),
+          activeArtboard: 0,
+          spots: spots, selection: marksState === "selected" ? 2 : 0, desktop: "C:\\UI-preview"
+        });
+      }
       if (action === "pickFolder") return reply(message, { path: "C:\\UI-preview\\TIFF" });
       if (action === "preview") {
         if (new URLSearchParams(location.search).has("preview-error")) return reply(message, null, "模拟取图失败，请刷新后重试。");
@@ -163,19 +175,32 @@
         if (state === "missing") layers.splice(1, 1);
         var running = action === "imposeRun";
         var objectMode = im.sourceMode === "object";
-        var die, item, same, dieCount, itemCount;
+        var die, item, same, dieCount, itemCount, selectionIsResult;
+        if (state === "new-doc") {
+          pickedImposeDies = pickedImposeItems = 0;
+          manualImposeItems = false;
+        }
         if (objectMode) {
+          var selection = page.getAttribute("data-ui-impose-selection");
           if (action === "imposePickDies") {
             if (state === "pick-empty") return reply(message, null, "请先在画布中选中闭合刀线或格位对象。");
+            if (pickedImposeDies) manualImposeItems = false;
             pickedImposeDies = 20;
+            page.setAttribute("data-ui-impose-selection", "0");
+            selection = "0";
           }
           if (action === "imposePickItems") {
             if (state === "pick-empty") return reply(message, null, "请先在画布中选中要拼版的可见、未锁定对象。");
-            pickedImposeItems = 3;
+            pickedImposeItems = Number(selection) || 3;
+            manualImposeItems = true;
           }
-          if (action === "imposeClearObject") pickedImposeDies = pickedImposeItems = 0;
+          if (action === "imposeClearObject") {
+            pickedImposeDies = pickedImposeItems = 0;
+            manualImposeItems = false;
+          }
           dieCount = pickedImposeDies;
-          itemCount = pickedImposeItems;
+          selectionIsResult = dieCount > 0 && !manualImposeItems && selection === "result";
+          itemCount = manualImposeItems ? pickedImposeItems : dieCount ? Number(selection) || 0 : 0;
         } else {
           die = layers.find(function (layer) { return layer.id === im.dieLayerId; });
           item = layers.find(function (layer) { return layer.id === im.itemLayerId; });
@@ -194,11 +219,17 @@
           dieLayerId: die ? die.id : "", itemLayerId: item ? item.id : "", dieCount: dieCount, itemCount: itemCount,
           pickedDieCount: pickedImposeDies, pickedItemCount: pickedImposeItems,
           rows: dieCount ? 4 : 0, cols: dieCount ? 5 : 0,
+          regularGrid: !!dieCount, selectionIsResult: !!selectionIsResult, objectSource: manualImposeItems ? "manual" : "auto",
+          slotOrientation: "portrait", itemOrientation: objectMode && itemCount === 9 ? "landscape" : "portrait",
           sameLayer: !!same, dieHidden: !!die && !die.visible, itemHidden: !!item && !item.visible,
           itemLocked: !!item && !item.editable, itemTemplate: false
         });
         if (!dieCount || !itemCount) return reply(message, null, "当前模式没有可用的格位或对象。");
         page.setAttribute("data-ui-impose", JSON.stringify(im));
+        if (objectMode && !manualImposeItems) {
+          page.setAttribute("data-ui-impose-selection", "result");
+          window.dispatchEvent(new Event("yunli:selectionChanged"));
+        }
         var placed = im.fillMode === "once" ? Math.min(dieCount, itemCount) : dieCount;
         var used = Math.min(placed, itemCount);
         var moved = im.placement === "move" ? used : 0;

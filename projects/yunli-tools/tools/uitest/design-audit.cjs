@@ -105,8 +105,12 @@ async function routeAssets(page) {
         await page.waitForFunction(() => !document.getElementById("im-run").disabled);
         if (surface === "impose-object") {
           await page.locator("#im-tab-object").click();
-          await page.getByRole("button", {name:"设为刀线格位"}).click();
-          await page.getByRole("button", {name:"设为拼版对象"}).click();
+          await page.getByRole("button", {name:"识别刀线"}).click();
+          await page.locator('#im-die-count').filter({hasText:"20格"}).waitFor();
+          await page.evaluate(() => {
+            document.documentElement.setAttribute("data-ui-impose-selection", "9");
+            window.__yunliDeliver(btoa(JSON.stringify({eventType:"selectionChanged"})));
+          });
           await page.waitForFunction(() => !document.getElementById("im-run").disabled);
         }
       } else if (surface === "split") {
@@ -146,7 +150,11 @@ async function routeAssets(page) {
         assert.ok(await selects.evaluateAll(els => els.every(el => el.offsetWidth === 136 && el.offsetHeight === 24)),label + " 拼版选择器尺寸");
         if (surface === "impose-object") {
           assert.ok(await panel.locator(".impose-pick-btn").evaluateAll(els => els.length === 2 && els.every(el =>
-            el.offsetWidth === 136 && el.offsetHeight === 24 && el.scrollWidth <= el.clientWidth)),label + " 设为来源按钮尺寸");
+            el.offsetWidth === 136 && el.offsetHeight === 24 && el.scrollWidth <= el.clientWidth)),label + " 识别按钮尺寸");
+          assert.ok(await panel.locator('#im-panel-object .export-param-row').evaluateAll(rows => rows.every(row => {
+            const [text, button] = row.children;
+            return text.getBoundingClientRect().right < button.getBoundingClientRect().left;
+          })), label + " 数量与按钮不能重叠");
         }
       }
       if (maskMode) {
@@ -181,6 +189,46 @@ async function routeAssets(page) {
     assert.equal(await state.locator("#mk-size").inputValue(),"8");
     assert.ok(await state.locator("#mk-bisect").isChecked());
     assert.equal(await state.locator("#mk-comment").inputValue(),"窗口切换测试");
+    const markStatus = state.locator("#marks-status");
+    const markRun = state.locator("#marks-run");
+    const markRefresh = state.getByRole("button", {name:"刷新文档状态"});
+    const goldSpot = state.locator('#mk-spots input[data-name="烫金"]');
+    const setMarkState = (value, notify = true) => state.evaluate(({ value, notify }) => {
+      document.documentElement.setAttribute("data-ui-marks-state", value);
+      if (notify) window.__yunliDeliver(btoa(JSON.stringify({eventType:"selectionChanged"})));
+    }, { value, notify });
+
+    await goldSpot.check();
+    await setMarkState("selected");
+    await markStatus.filter({hasText:"已选中对象，按选区生成。"}).waitFor();
+    assert.ok(await state.locator("#mk-hot").isDisabled());
+    assert.ok(await state.locator("#mk-adapt").isDisabled());
+    assert.equal(await state.locator('#mk-spots input[data-name="局部UV"]').count(), 1);
+    assert.ok(await goldSpot.isChecked(), "同一文档更新专色列表时应保留勾选");
+    assert.equal(await state.locator("#mk-size").inputValue(), "8");
+    assert.equal(await state.locator("#mk-comment").inputValue(), "窗口切换测试");
+
+    await setMarkState("");
+    await markStatus.filter({hasText:"按画板生成。"}).waitFor();
+    assert.ok(await state.locator("#mk-hot").isEnabled());
+    assert.ok(await state.locator("#mk-adapt").isEnabled());
+    await setMarkState("empty");
+    await state.locator("#marks-status.err").filter({hasText:"请先打开文档。"}).waitFor();
+    assert.ok(await markRun.isDisabled());
+    assert.equal(await state.locator("#doc-name").textContent(), "未打开文档");
+    assert.equal(await state.locator("#mk-spots input").count(), 0);
+
+    await setMarkState("", false);
+    await markRefresh.click();
+    await markStatus.filter({hasText:"按画板生成。"}).waitFor();
+    assert.ok(await markRun.isEnabled());
+    await markRun.click();
+    await markStatus.filter({hasText:"标记已生成。"}).waitFor();
+    await setMarkState("selected");
+    await state.waitForTimeout(350);
+    assert.equal(await markStatus.textContent(), "标记已生成。");
+    await markRefresh.click();
+    await markStatus.filter({hasText:"已选中对象，按选区生成。"}).waitFor();
     await state.close();
     // 没有桥和画板数据时，导出卡片应按内容收缩。
     const empty = await browser.newPage({viewport:{width:348,height:648}});
@@ -397,7 +445,15 @@ async function routeAssets(page) {
     const imPickItem = impose.locator("#im-pick-items");
     const imClear = impose.locator("#im-clear-object");
     const imObjMeta = impose.locator("#im-obj-meta");
-    const emptyObjectStatus = "请先在画布中分别选中刀线和图稿，点击下方按钮设置。";
+    const imDieCount = impose.locator("#im-die-count");
+    const imItemCount = impose.locator("#im-item-count");
+    const imFill = impose.locator("#im-fill");
+    const imRotate = impose.locator("#im-rotate");
+    const emptyObjectStatus = "请在画布中选中刀线，再点击「识别刀线」。";
+    const setImposeSelection = count => imRoot.evaluate((el, value) => {
+      el.setAttribute("data-ui-impose-selection", value);
+      window.__yunliDeliver(btoa(JSON.stringify({eventType:"selectionChanged"})));
+    }, String(count));
     const ready = () => impose.waitForFunction(() => !document.getElementById("im-run").disabled);
     const setImposeState = state => imRoot.evaluate((el, value) => el.setAttribute("data-ui-impose-state", value), state);
     const expectImposeStatus = message => impose.getByText(message, {exact:true}).waitFor();
@@ -411,10 +467,10 @@ async function routeAssets(page) {
     assert.equal(await impose.locator("#im-meta").textContent(), "刀线 20 格（约 4 行 × 5 列） · 对象 16 个");
     assert.equal(await move.getAttribute("aria-checked"), "true");
     await imRun.click();
-    await impose.getByText(/已拼 16 格.*移动 16 个.*留空 4 格/).waitFor();
+    await impose.getByText(/已拼 20 格.*移动 16 个.*复制 4 个/).waitFor();
     assert.deepEqual(JSON.parse(await imRoot.getAttribute("data-ui-impose")), {
       dieLayerId:"doc1:die", itemLayerId:"doc1:cards", sourceMode:"layer", placement:"move", order:"h-lr-tb",
-      fillMode:"once", itemOrder:"pos_h", rotation:"0"
+      fillMode:"cycle", itemOrder:"pos_h", rotation:"0"
     });
     await setImposeState("reordered");
     await imRefresh.click();
@@ -460,17 +516,37 @@ async function routeAssets(page) {
     await expectImposeStatus(emptyObjectStatus);
     await impose.waitForFunction(() => document.activeElement.id === "im-tab-object");
     assert.equal(await imObjectTab.getAttribute("aria-selected"), "true");
+    assert.equal(await imPickDie.textContent(), "识别刀线");
+    assert.equal(await imPickItem.textContent(), "识别对象");
+    assert.equal(await impose.locator("#im-die-count").textContent(), "0格");
+    assert.equal(await impose.locator("#im-item-count").textContent(), "0个");
     assert.ok(await imDie.isHidden() && await imItem.isHidden());
     assert.ok(await imRun.isDisabled() && await imClear.isHidden());
     assert.equal(await impose.locator("#im-status").getAttribute("class"), "status");
     await imPickDie.click();
-    await expectImposeStatus("已设刀线 20 格，请选中图稿并点击「设为拼版对象」。");
-    assert.equal(await imObjMeta.textContent(), "刀线 20 格（约 4 行 × 5 列） · 对象 0 个");
+    await expectImposeStatus("已识别刀线。选中图稿后将自动识别对象。");
+    assert.equal(await imDieCount.textContent(), "20格");
+    assert.equal(await imItemCount.textContent(), "0个");
     assert.ok(await imRun.isDisabled());
+    await setImposeSelection(9);
+    await ready();
+    assert.equal(await imItemCount.textContent(), "9个");
+    assert.equal(await imFill.inputValue(), "cycle", "手动填充规则应保留");
+    assert.equal(await imRotate.inputValue(), "90", "手动旋转应保留");
+    await imRun.click();
+    await impose.getByText(/已拼 20 格.*复制 20 个/).waitFor();
+    assert.ok(await imRun.isDisabled(), "结果选区不能再次用作自动来源");
+    await setImposeSelection(3);
+    await ready();
+    assert.equal(await imItemCount.textContent(), "3个");
     await imPickItem.click();
-    await expectImposeStatus("已设为拼版对象（3 个），可以开始拼版。");
+    await expectImposeStatus("已固定拼版对象，可以开始拼版。");
+    await setImposeSelection(18);
+    await imRefresh.click();
+    await ready();
     assert.ok(await imClear.isVisible());
-    assert.equal(await imObjMeta.textContent(), "刀线 20 格（约 4 行 × 5 列） · 对象 3 个");
+    assert.equal(await imItemCount.textContent(), "3个");
+    assert.match(await imObjMeta.textContent(), /固定对象/);
     await impose.screenshot({path:path.join(shots,"redesign-impose-272-object.png")});
     await imRun.click();
     await impose.getByText(/已拼 20 格.*复制 20 个/).waitFor();
@@ -483,17 +559,20 @@ async function routeAssets(page) {
     assert.ok(await imPickItem.isHidden() && await imClear.isHidden());
     await imObjectTab.click();
     await ready();
-    assert.equal(await imObjMeta.textContent(), "刀线 20 格（约 4 行 × 5 列） · 对象 3 个");
+    assert.equal(await imDieCount.textContent(), "20格");
+    assert.equal(await imItemCount.textContent(), "3个");
     await setImposeState("pick-empty");
     await imPickDie.click();
     await expectImposeStatus("请先在画布中选中闭合刀线或格位对象。");
     await imPickItem.click();
     await expectImposeStatus("请先在画布中选中要拼版的可见、未锁定对象。");
-    assert.equal(await imObjMeta.textContent(), "刀线 20 格（约 4 行 × 5 列） · 对象 3 个");
+    assert.equal(await imDieCount.textContent(), "20格");
+    assert.equal(await imItemCount.textContent(), "3个");
     assert.ok(await imRun.isEnabled());
     await imClear.click();
     await expectImposeStatus(emptyObjectStatus);
-    assert.equal(await imObjMeta.textContent(), "刀线 0 格 · 对象 0 个");
+    assert.equal(await imDieCount.textContent(), "0格");
+    assert.equal(await imItemCount.textContent(), "0个");
     assert.ok(await imRun.isDisabled() && await imClear.isHidden());
     await imLayerTab.click();
     await ready();
@@ -517,13 +596,38 @@ async function routeAssets(page) {
     await impose.screenshot({path:path.join(shots,"redesign-impose-272-empty.png")});
     await imObjectTab.click();
     await expectImposeStatus(emptyObjectStatus);
+    await setImposeSelection(3);
     await imPickItem.click();
-    await expectImposeStatus("已设拼版对象 3 个，请选中刀线并点击「设为刀线格位」。");
+    await expectImposeStatus("已固定拼版对象。请选中刀线，再点击「识别刀线」。");
     await imPickDie.click();
-    await expectImposeStatus("已设刀线格位（20 格），可以开始拼版。");
+    await expectImposeStatus("已识别刀线，可以开始拼版。");
     await imRun.click();
     await impose.getByText(/已拼 20 格.*复制 20 个/).waitFor();
     assert.equal(JSON.parse(await imRoot.getAttribute("data-ui-impose")).sourceMode, "object");
+    await imPickDie.click();
+    await expectImposeStatus("已识别刀线。选中图稿后将自动识别对象。");
+    await impose.locator("#im-order").selectOption("h-lr-tb");
+    await setImposeSelection(9);
+    await ready();
+    const recommendation = impose.getByRole("button", {name:"应用推荐"});
+    await recommendation.click();
+    assert.equal(await imFill.inputValue(), "row_repeat");
+    assert.equal(await imRotate.inputValue(), "auto");
+    await imRun.click();
+    await impose.getByText(/已拼 20 格.*复制 20 个/).waitFor();
+    assert.equal(JSON.parse(await imRoot.getAttribute("data-ui-impose")).fillMode, "row_repeat");
+    await setImposeSelection(18);
+    await ready();
+    assert.equal(await imFill.inputValue(), "tail");
+    assert.equal(await imRotate.inputValue(), "0");
+    await imRun.click();
+    await impose.getByText(/已拼 20 格.*复制 20 个/).waitFor();
+    assert.equal(JSON.parse(await imRoot.getAttribute("data-ui-impose")).fillMode, "tail");
+    await setImposeState("new-doc");
+    await setImposeSelection(1);
+    await expectImposeStatus(emptyObjectStatus);
+    assert.equal(await imDieCount.textContent(), "0格");
+    assert.equal(await imItemCount.textContent(), "0个");
     await impose.close();
     const split = await browser.newPage({viewport:{width:272,height:400}});
     await routeAssets(split);
@@ -598,9 +702,7 @@ async function routeAssets(page) {
     const markRow = layers.locator('.layer-row[data-layer-index="0"]');
     const markPin = markRow.locator(".layer-pin");
     const markCheck = markRow.locator(".layer-export-input");
-    await markCheck.check();
-    await markPin.click();
-    assert.equal(await markPin.getAttribute("aria-pressed"),"true","点击图钉应点亮常驻");
+    assert.equal(await markPin.getAttribute("aria-pressed"),"true","印刷标记应默认常驻");
     assert.ok(await markRow.evaluate(e => e.classList.contains("is-carry")),"常驻图层需高亮");
     assert.equal(await markCheck.isChecked(),false,"点亮常驻图钉时取消导出");
     assert.equal(await markCheck.isVisible(),false,"常驻图层隐藏复选框");
@@ -609,8 +711,17 @@ async function routeAssets(page) {
     await markPin.click();
     assert.equal(await markPin.getAttribute("aria-pressed"),"false");
     assert.ok(await markCheck.isVisible() && await markCheck.isEnabled(),"取消常驻后恢复复选框");
-    await markCheck.check();
-    await markPin.click();
+    await layers.locator("html").evaluate(el => el.setAttribute("data-ui-export-doc", "reordered"));
+    await layers.locator("#ex-refresh").click();
+    await layers.locator('.layer-row[data-layer-index="1"] .layer-pin[data-layer-name="印刷标记"]').waitFor();
+    const movedMarkPin = layers.locator('.layer-pin[data-layer-name="印刷标记"]');
+    assert.equal(await movedMarkPin.getAttribute("aria-pressed"),"false","图层重排后应保留手动取消常驻");
+    const movedMarkCheck = layers.locator('.layer-row[data-layer-index="1"] .layer-export-input');
+    await movedMarkCheck.check();
+    await movedMarkPin.click();
+    assert.equal(await movedMarkCheck.isChecked(), false);
+    assert.equal(await movedMarkCheck.isVisible(), false);
+    assert.equal(await movedMarkCheck.isDisabled(), true);
     assert.ok(await layers.locator("#export-run").evaluate(button => {
       const rect = button.getBoundingClientRect();
       const text = document.createRange();
@@ -624,14 +735,14 @@ async function routeAssets(page) {
     assert.equal(await layers.locator("#ex-layer-scope").inputValue(),"active");
     assert.ok(await goldRow.locator(".layer-export-input").isChecked());
     assert.equal(await goldToggle.getAttribute("data-color"),"gray");
-    assert.equal(await markPin.getAttribute("aria-pressed"),"true");
+    assert.equal(await movedMarkPin.getAttribute("aria-pressed"),"true");
     assert.ok((await layers.locator("#ex-foot-hint").textContent()).includes("常驻：印刷标记"),"图层页脚应显示具体常驻图层名");
     await layers.locator("#export-run").click();
     await layers.waitForFunction(() => document.getElementById("export-status").textContent.includes("已导出"));
     const layerReq = JSON.parse(await layers.evaluate(() => document.documentElement.getAttribute("data-ui-export")));
     assert.deepEqual(layerReq.cmyk.boards,[],"图层页签导出不得带出画板四色勾选项");
     assert.deepEqual(layerReq.gray.boards,[],"图层页签导出不得带出画板灰度勾选项");
-    assert.deepEqual(layerReq.carryLayers,[0],"常驻图层索引");
+    assert.deepEqual(layerReq.carryLayers,[1],"常驻图层使用重排后的索引");
     assert.equal(layerReq.layerExport.format,"jpg");
     assert.equal(layerReq.layerExport.antialias,"优化文字");
     assert.equal(layerReq.layerExport.scope,"active");
@@ -650,6 +761,13 @@ async function routeAssets(page) {
     assert.equal(boardReq.gray.antialias,"优化文字");
     assert.deepEqual(boardReq.layerExport.layers,[],"画板页签导出不得带出图层勾选项");
     assert.deepEqual(boardReq.carryLayers,[],"画板导出不携带常驻图层");
+    await layers.locator("#ex-tab-layers").click();
+    await movedMarkPin.click();
+    await layers.locator("html").evaluate(el => el.setAttribute("data-ui-export-doc", "new-doc"));
+    await layers.locator("#ex-refresh").click();
+    const nanoToggle = layers.locator('#ex-layer-list .layer-row').filter({hasText:"纳米"}).locator(".color-toggle");
+    assert.equal(await nanoToggle.getAttribute("data-color"), "gray", "纳米图层应默认灰度");
+    assert.equal(await movedMarkPin.getAttribute("aria-pressed"), "true", "切换到同名的另一份文档后重新预钉");
     await layers.close();
     console.log(count + "/" + sizes.length * surfaces.length * 2 + " 布局检查通过（模拟桥）");
   } finally { await browser.close(); }

@@ -59,8 +59,11 @@ var YunLiTools = {
         try { activeArtboard = doc.artboards.getActiveArtboardIndex(); } catch (eAb) { activeArtboard = 0; }
         var desktop = "";
         try { desktop = Folder.desktop.fsName; } catch (e1) {}
+        var documentPath = "";
+        try { documentPath = doc.fullName.fsName; } catch (e2) {}
         return {
             name: doc.name,
+            documentPath: documentPath,
             artboards: boards,
             layers: layers,
             activeArtboard: activeArtboard,

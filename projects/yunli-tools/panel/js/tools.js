@@ -1,14 +1,23 @@
 // 标记保持左右分区；文件导出「画板」「图层」共用同构双区布局与行内四色/灰度翻转胶囊。
 (function () {
   "use strict";
-  var PROCESS_RE = /(白墨|烫金|烫银|金|银|UV|工艺|击凸|压纹|压凹|起鼓|专色|局部|刀线|刀模|模切|激凸|磨砂|逆向|光油|哑油|spot|foil|varnish|uv)/i;
+  var PROCESS_RE = /(白墨|烫金|烫银|金|银|UV|工艺|击凸|压纹|压凹|起鼓|专色|局部|刀线|刀模|模切|激凸|磨砂|逆向|光油|哑油|纳米|烫色|冷烫|单独出黑|单黑|出黑|丝印|烫印|特白|spot|foil|varnish)/i;
+  var DEFAULT_CARRY_RE = /^(标记图层|印刷标记)$/;
   var DEFAULT_ANTIALIAS = "优化文字";
   var doc = null;
   var boardSig = "";
   var spotSig = "";
   var layerSig = "";
+  var layerChoices = new Map();
   var activeExportTab = "boards";
   var previewDirty = false;
+  var marksBusy = false;
+  var exportBusy = false;
+  var inspectInFlight = false;
+  var inspectQueued = false;
+  var inspectReqSeq = 0;
+  var selTimer = null;
+  var ignoreSelUntil = 0;
   var processes = ["无", "烫金", "烫银", "UV1", "UV2", "UV3", "UV4", "UV5"];
 
   function $(id) { return document.getElementById(id); }
@@ -49,7 +58,8 @@
     for (n = 0; n < spots.length; n++) spots[n].disabled = !sepOn;
   }
 
-  function fillSpots(names) {
+  function fillSpots(names, preserveChecked) {
+    var checked = preserveChecked ? new Set(chosenSpots()) : new Set();
     var box = $("mk-spots");
     box.textContent = "";
     if (!names || !names.length) {
@@ -66,6 +76,7 @@
       var input = document.createElement("input");
       input.type = "checkbox";
       input.setAttribute("data-name", names[i]);
+      input.checked = checked.has(names[i]);
       label.appendChild(input);
       label.appendChild(document.createTextNode(names[i]));
       box.appendChild(label);
@@ -191,7 +202,21 @@
       box.appendChild(empty);
       return;
     }
+    var nameCounts = new Map();
     layers.forEach(function (layer) {
+      nameCounts.set(layer.name, (nameCounts.get(layer.name) || 0) + 1);
+    });
+    layerChoices.forEach(function (_, name) {
+      if (nameCounts.get(name) !== 1) layerChoices.delete(name);
+    });
+    layers.forEach(function (layer) {
+      // 保留唯一图层名的选择，避免列表重排后沿用旧索引。
+      var unique = nameCounts.get(layer.name) === 1;
+      var choice = unique && layerChoices.get(layer.name);
+      if (!choice) {
+        choice = { carry: DEFAULT_CARRY_RE.test(layer.name), checked: false, color: defaultColorForName(layer.name) };
+        if (unique) layerChoices.set(layer.name, choice);
+      }
       var row = document.createElement("div");
       row.className = "layer-row";
       row.setAttribute("data-layer-index", String(layer.index));
@@ -210,38 +235,39 @@
       name.title = layer.name + (layer.visible ? "" : "（当前隐藏）") + (layer.locked ? "（已锁定）" : "");
       exportLabel.appendChild(name);
 
-      var colorBtn = makeColorToggle(layer.name, defaultColorForName(layer.name), syncExportSummary);
+      var colorBtn = makeColorToggle(layer.name, choice.color, function () {
+        choice.color = colorBtn.getAttribute("data-color");
+        syncExportSummary();
+      });
 
       var pinBtn = document.createElement("button");
       pinBtn.type = "button";
       pinBtn.className = "icon-button layer-pin";
-      pinBtn.setAttribute("aria-pressed", "false");
       pinBtn.setAttribute("data-layer-index", String(layer.index));
       pinBtn.setAttribute("data-layer-name", layer.name);
       pinBtn.setAttribute("aria-label", "常驻图层：" + layer.name);
       pinBtn.title = "钉住为常驻图层（按图层导出时始终显示此图层）";
       pinBtn.appendChild(YunLiUI.icon("pin"));
 
+      function paintChoice() {
+        pinBtn.setAttribute("aria-pressed", String(choice.carry));
+        row.classList.toggle("is-carry", choice.carry);
+        row.classList.toggle("is-export", choice.checked);
+        exportInput.disabled = choice.carry;
+        exportInput.checked = choice.checked;
+      }
       exportInput.addEventListener("change", function () {
-        var on = this.checked;
-        row.classList.toggle("is-export", on);
-        if (on) {
-          pinBtn.setAttribute("aria-pressed", "false");
-          row.classList.remove("is-carry");
-        }
+        choice.checked = this.checked;
+        paintChoice();
         syncExportSummary();
       });
       pinBtn.addEventListener("click", function () {
-        var on = this.getAttribute("aria-pressed") !== "true";
-        this.setAttribute("aria-pressed", on ? "true" : "false");
-        row.classList.toggle("is-carry", on);
-        exportInput.disabled = on;
-        if (on) {
-          exportInput.checked = false;
-          row.classList.remove("is-export");
-        }
+        choice.carry = !choice.carry;
+        if (choice.carry) choice.checked = false;
+        paintChoice();
         syncExportSummary();
       });
+      paintChoice();
 
       row.appendChild(exportLabel);
       row.appendChild(colorBtn);
@@ -351,7 +377,7 @@
         hintText = boardCount ? ("已选 " + boardCount + " 个画板") : "LZW 压缩 · TIFF 输出";
       } else {
         var fmtLabel = layerFormat().toUpperCase().replace("TIF", "TIFF");
-        var carryTail = carryCount === 1 ? (" · 常驻：" + carryItems[0].name) : (carryCount > 1 ? (" · 常驻 " + carryCount + " 层") : "");
+        var carryTail = carryCount ? " · 常驻：" + carryItems.map(function (item) { return item.name; }).join("、") : "";
         hintText = (layerCount ? ("已选 " + layerCount + " 个图层 · " + fmtLabel) : ("图层 · " + fmtLabel + " 输出")) + carryTail;
       }
       footHint.textContent = hintText;
@@ -402,20 +428,43 @@
     return { cmyk: cmyk, gray: gray };
   }
 
+  function applyDocError(error) {
+    YunLiExportPreview.pause();
+    doc = null;
+    var file = $("doc-name");
+    if (file) file.textContent = "未打开文档";
+    spotSig = "";
+    fillSpots([]);
+    syncMarkLocks();
+    $("marks-run").disabled = true;
+    $("export-run").disabled = true;
+    if (!marksBusy) setStatus("marks-status", error.message, "err");
+    if (!exportBusy) setStatus("export-status", error.message, "err");
+  }
+
   function loadDoc() {
+    var seq = ++inspectReqSeq;
+    inspectInFlight = true;
     return YunLiTool.request("inspect").then(function (data) {
+      if (seq !== inspectReqSeq) return null;
+      var docKey = data.documentPath || data.name;
+      var sameDoc = doc && (doc.documentPath || doc.name) === docKey;
+      if (!sameDoc) {
+        layerChoices.clear();
+        layerSig = "";
+      }
       doc = data;
-      var file = document.getElementById("doc-name");
+      var file = $("doc-name");
       if (file) file.textContent = data.name;
       if (!$("ex-folder").value && data.desktop) $("ex-folder").value = data.desktop;
       var boards = data.artboards || [];
       var layers = data.layers || [];
-      var boardKey = JSON.stringify([data.name, boards]);
-      var spotKey = JSON.stringify([data.name, data.spots]);
-      var layerKey = JSON.stringify([data.name, layers]);
+      var boardKey = JSON.stringify([docKey, boards]);
+      var spotKey = JSON.stringify([docKey, data.spots]);
+      var layerKey = JSON.stringify([docKey, layers]);
       if (spotKey !== spotSig) {
         spotSig = spotKey;
-        fillSpots(data.spots || []);
+        fillSpots(data.spots || [], sameDoc);
       }
       if (boardKey !== boardSig) {
         boardSig = boardKey;
@@ -428,39 +477,74 @@
       }
       syncMarkLocks();
       syncExportSummary();
-      var where = data.selection > 0 ? "已选中对象，按选区生成。" : "按画板生成。";
-      setStatus("marks-status", data.name + " · " + where, "");
-      setStatus("export-status", data.name + " · " + boards.length + " 个画板 · " + layers.length + " 个图层", "");
-      $("marks-run").disabled = false;
-      $("export-run").disabled = false;
+      if (!marksBusy) {
+        var where = data.selection > 0 ? "已选中对象，按选区生成。" : "按画板生成。";
+        setStatus("marks-status", data.name + " · " + where, "");
+      }
+      if (!exportBusy) setStatus("export-status", data.name + " · " + boards.length + " 个画板 · " + layers.length + " 个图层", "");
+      $("marks-run").disabled = marksBusy;
+      $("export-run").disabled = exportBusy;
       return data;
     });
   }
 
+  function refreshDoc(routeName) {
+    var request = loadDoc();
+    var seq = inspectReqSeq;
+    return request.then(function (data) {
+      if (!data || seq !== inspectReqSeq || routeName !== "export" || YunLiUI.route() !== "export") return;
+      if (activeExportTab === "boards") {
+        YunLiExportPreview.refresh(data);
+        previewDirty = false;
+      } else {
+        previewDirty = true;
+      }
+    }).catch(function (error) {
+      if (seq === inspectReqSeq) applyDocError(error);
+    }).then(function () {
+      if (seq !== inspectReqSeq) return;
+      inspectInFlight = false;
+      if (inspectQueued) {
+        inspectQueued = false;
+        scheduleAutoRefresh(150);
+      }
+    });
+  }
+
+  function canAutoRefresh(routeName) {
+    return (routeName === "marks" || routeName === "home") &&
+      !marksBusy && !exportBusy && Date.now() >= ignoreSelUntil;
+  }
+
+  function scheduleAutoRefresh(delay) {
+    if (!canAutoRefresh(YunLiUI.route())) return;
+    clearTimeout(selTimer);
+    selTimer = setTimeout(function () {
+      var routeName = YunLiUI.route();
+      if (!canAutoRefresh(routeName)) return;
+      if (inspectInFlight) inspectQueued = true;
+      else refreshDoc(routeName);
+    }, delay);
+  }
+
+  window.addEventListener("yunli:selectionChanged", function () { scheduleAutoRefresh(220); });
+
   window.YunLiPages = {
     enter: function (name) {
       if (name !== "export") YunLiExportPreview.pause();
-      if (name !== "marks" && name !== "export" && name !== "home") return;
-      loadDoc().then(function (data) {
-        if (name === "export") {
-          if (activeExportTab === "boards") {
-            YunLiExportPreview.refresh(data);
-            previewDirty = false;
-          } else {
-            previewDirty = true;
-          }
-        }
-      }).catch(function (e) {
-        YunLiExportPreview.pause();
-        doc = null;
-        $("marks-run").disabled = true;
-        $("export-run").disabled = true;
-        setStatus("marks-status", e.message, "err");
-        setStatus("export-status", e.message, "err");
-      });
+      if (name === "marks" || name === "export" || name === "home") refreshDoc(name);
     }
   };
 
+  $("mk-refresh").appendChild(YunLiUI.icon("refresh"));
+  $("mk-refresh").addEventListener("click", function () {
+    if (marksBusy) return;
+    ignoreSelUntil = 0;
+    inspectQueued = false;
+    clearTimeout(selTimer);
+    setStatus("marks-status", "正在读取文档…", "");
+    refreshDoc("marks");
+  });
   $("ex-refresh").addEventListener("click", function () { window.YunLiPages.enter("export"); });
   $("ex-tab-boards").addEventListener("click", function () { switchExportTab("boards"); });
   $("ex-tab-layers").addEventListener("click", function () { switchExportTab("layers"); });
@@ -540,7 +624,9 @@
       return;
     }
     var button = this;
+    marksBusy = true;
     button.disabled = true;
+    $("mk-refresh").disabled = true;
     setStatus("marks-status", "正在生成标记…", "");
     YunLiTool.request("marks", {
       size: size,
@@ -563,10 +649,15 @@
       vSpace: vSpace,
       spots: $("mk-sep").checked ? chosenSpots() : []
     }).then(function () {
+      ignoreSelUntil = Date.now() + 1200;
       setStatus("marks-status", "标记已生成。", "ok");
     }).catch(function (e) {
       setStatus("marks-status", e.message, "err");
-    }).then(function () { button.disabled = false; });
+    }).then(function () {
+      marksBusy = false;
+      $("mk-refresh").disabled = false;
+      button.disabled = !doc;
+    });
   });
 
   $("export-run").addEventListener("click", function () {
@@ -600,6 +691,7 @@
     }
 
     var button = this;
+    exportBusy = true;
     button.disabled = true;
     setStatus("export-status", "正在导出…", "");
     YunLiTool.request("export", {
@@ -610,12 +702,16 @@
       cmyk: { lzw: true, ppi: boardPpi, antialias: DEFAULT_ANTIALIAS, boards: cmyk },
       gray: { lzw: true, ppi: boardPpi, antialias: DEFAULT_ANTIALIAS, boards: gray }
     }).then(function (data) {
+      ignoreSelUntil = Date.now() + 1200;
       var total = (data && data.count) || (cmyk.length + gray.length + pickedLayers.length);
       var carryText = carryLayers.length ? ("，常驻图层 " + carryLayers.length + " 层") : "";
       setStatus("export-status", "已导出 " + total + " 个文件" + carryText + "。", "ok");
     }).catch(function (e) {
       setStatus("export-status", e.message, "err");
-    }).then(function () { button.disabled = false; });
+    }).then(function () {
+      exportBusy = false;
+      button.disabled = !doc;
+    });
   });
 
   syncMarkLocks();

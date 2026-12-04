@@ -3521,12 +3521,23 @@ typedef struct {
 } ImposeLayers;
 
 static ArtVec g_imposePickedDies;
+static ArtVec g_imposePickedDieRoots;
 static ArtVec g_imposePickedItems;
+static ArtVec g_imposeResults;
+static int g_imposeItemsManual;
+
+static void ClearImposeObjectSources(void)
+{
+    ArtVecFree(&g_imposePickedDies);
+    ArtVecFree(&g_imposePickedDieRoots);
+    ArtVecFree(&g_imposePickedItems);
+    g_imposeItemsManual = 0;
+}
 
 static void ClearImposePicked(void)
 {
-    ArtVecFree(&g_imposePickedDies);
-    ArtVecFree(&g_imposePickedItems);
+    ClearImposeObjectSources();
+    ArtVecFree(&g_imposeResults);
 }
 
 typedef struct {
@@ -3745,9 +3756,10 @@ static int PruneImposePicked(const ImposeLayers *layers, ArtVec *picked, int for
         AIArtHandle art = picked->items[i];
         if (seen[i] && IsUsableImposeArt(layers, art, forItems)) ok = AppendImposeArt(out, art);
     }
-    if (ok) {
-        if (out->count) memcpy(picked->items, out->items, (size_t)out->count * sizeof(*out->items));
-        picked->count = out->count;
+    if (ok && out->count != picked->count) {
+        /* 固定来源部分失效时，要求重新识别整组选区。 */
+        ArtVecFree(picked);
+        out->count = 0;
     }
     free(seen);
     return ok;
@@ -3784,54 +3796,107 @@ static int IsUnclippedImposeGroup(AIArtHandle art)
            N.group->GetGroupClipped(art, &clipped) == 0 && !clipped;
 }
 
-/* 返回 1 表示只含闭合刀线，0 表示需要按直接子对象处理，-1 表示读取失败。 */
-static int ExtractImposePureDieCuts(AIArtHandle group, ArtVec *out)
+/* 忽略 SDK 浮点舍入。贴边格位仍是两个独立格位。 */
+static const double kImposeBoundsEpsilon = 0.01;
+
+static int ImposeBoundsContain(const AIRealRect *outer, const AIRealRect *inner)
 {
-    AIArtHandle child = NULL;
-    if (N.art->GetArtFirstChild(group, &child) != 0) return -1;
-    int previous = out->count;
-    while (child) {
-        if (IsImposeArtVisible(child) && !IsImposeGuide(child)) {
-            if (IsUnclippedImposeGroup(child)) {
-                int result = ExtractImposePureDieCuts(child, out);
-                if (result <= 0) return result;
-            } else {
-                if (!IsClosedDieCutGeometry(child, 0)) return 0;
-                if (!AppendImposeArt(out, child)) return -1;
-            }
-        }
-        AIArtHandle next = NULL;
-        if (N.art->GetArtSibling(child, &next) != 0) return -1;
-        child = next;
-    }
-    return out->count > previous;
+    return outer->left <= inner->left + kImposeBoundsEpsilon &&
+           outer->right >= inner->right - kImposeBoundsEpsilon &&
+           outer->bottom <= inner->bottom + kImposeBoundsEpsilon &&
+           outer->top >= inner->top - kImposeBoundsEpsilon;
 }
 
-static int CollectImposeDieCuts(const ArtVec *top, const ImposeLayers *layers, ArtVec *out)
+static int ImposeBoundsOverlap(const AIRealRect *a, const AIRealRect *b)
 {
-    if (top->count == 1 && IsUnclippedImposeGroup(top->items[0])) {
-        AIArtHandle group = top->items[0];
-        int result = ExtractImposePureDieCuts(group, out);
-        if (result < 0) return 0;
-        if (result > 0) return 1;
-        out->count = 0;
-        AIArtHandle child = NULL;
-        if (N.art->GetArtFirstChild(group, &child) != 0) return 0;
-        while (child) {
-            ImposeSlot slot;
-            int usable = layers ? IsUsableImposeArt(layers, child, 0) :
-                IsImposeArtVisible(child) && !IsImposeGuide(child) && ReadImposeSlot(child, &slot);
-            if (usable && !AppendImposeArt(out, child)) return 0;
-            AIArtHandle next = NULL;
-            if (N.art->GetArtSibling(child, &next) != 0) return 0;
-            child = next;
-        }
-        if (out->count >= 2) return 1;
-        out->count = 0;
+    return fmin(a->right, b->right) - fmax(a->left, b->left) > kImposeBoundsEpsilon &&
+           fmin(a->top, b->top) - fmax(a->bottom, b->bottom) > kImposeBoundsEpsilon;
+}
+
+/* 同一格的成品框与出血框共用外框。无法分开的组保留其原始结构。 */
+static int ReduceImposeDieSlots(AIArtHandle group, const ArtVec *details, ArtVec *out, int start)
+{
+    int count = out->count - start;
+    if (count <= 1) {
+        out->count = start;
+        return AppendImposeArt(out, group);
     }
+    AIRealRect *bounds = calloc((size_t)count, sizeof(*bounds));
+    unsigned char *contained = calloc((size_t)count, 1);
+    int ok = bounds && contained;
+    for (int i = 0; ok && i < count; i++) ok = GetArtEffectiveBounds(out->items[start + i], &bounds[i]);
+    for (int i = 0; ok && i < count; i++) {
+        for (int j = 0; j < count; j++) {
+            if (i != j && ImposeBoundsContain(&bounds[j], &bounds[i]) &&
+                (j < i || !ImposeBoundsContain(&bounds[i], &bounds[j]))) {
+                contained[i] = 1;
+                break;
+            }
+        }
+    }
+    int canSplit = ok;
+    for (int i = 0; canSplit && i < count; i++) {
+        if (contained[i]) continue;
+        for (int j = i + 1; j < count; j++) {
+            if (!contained[j] && ImposeBoundsOverlap(&bounds[i], &bounds[j])) {
+                canSplit = 0;
+                break;
+            }
+        }
+    }
+    for (int i = 0; canSplit && i < details->count; i++) {
+        AIRealRect detail;
+        int insideSlot = 0;
+        if (GetArtEffectiveBounds(details->items[i], &detail)) {
+            for (int j = 0; j < count && !insideSlot; j++) {
+                insideSlot = !contained[j] && ImposeBoundsContain(&bounds[j], &detail);
+            }
+        }
+        canSplit = insideSlot;
+    }
+    int kept = start;
+    if (canSplit) {
+        for (int i = 0; i < count; i++) {
+            if (!contained[i]) out->items[kept++] = out->items[start + i];
+        }
+    }
+    free(bounds);
+    free(contained);
+    if (!ok) return 0;
+    out->count = kept > start + 1 ? kept : start;
+    return out->count > start || AppendImposeArt(out, group);
+}
+
+static int CollectImposeDieGroup(AIArtHandle group, ArtVec *out)
+{
+    ArtVec details = {0};
+    AIArtHandle child = NULL;
+    int start = out->count;
+    int ok = N.art->GetArtFirstChild(group, &child) == 0;
+    while (ok && child) {
+        if (IsImposeArtVisible(child) && !IsImposeGuide(child)) {
+            int before = out->count;
+            if (IsUnclippedImposeGroup(child)) ok = CollectImposeDieGroup(child, out);
+            else if (IsClosedDieCutGeometry(child, 0)) ok = AppendImposeArt(out, child);
+            if (ok && out->count == before) ok = AppendImposeArt(&details, child);
+        }
+        AIArtHandle next = NULL;
+        if (ok) ok = N.art->GetArtSibling(child, &next) == 0;
+        child = next;
+    }
+    if (ok && out->count > start) ok = ReduceImposeDieSlots(group, &details, out, start);
+    ArtVecFree(&details);
+    return ok;
+}
+
+static int CollectImposeDieCuts(const ArtVec *top, ArtVec *out)
+{
     for (int i = 0; i < top->count; i++) {
+        AIArtHandle art = top->items[i];
+        int before = out->count;
+        if (IsUnclippedImposeGroup(art) && !CollectImposeDieGroup(art, out)) return 0;
         ImposeSlot slot;
-        if (ReadImposeSlot(top->items[i], &slot) && !AppendImposeArt(out, slot.art)) return 0;
+        if (out->count == before && ReadImposeSlot(art, &slot) && !AppendImposeArt(out, art)) return 0;
     }
     return 1;
 }
@@ -3839,22 +3904,19 @@ static int CollectImposeDieCuts(const ArtVec *top, const ImposeLayers *layers, A
 static int CollectLayerDieCuts(const ImposeLayerInfo *layer, ArtVec *out)
 {
     ArtVec top = {0};
-    int ok = CollectImposeLayerArts(layer, 0, &top) && CollectImposeDieCuts(&top, NULL, out);
+    int ok = CollectImposeLayerArts(layer, 0, &top) && CollectImposeDieCuts(&top, out);
     ArtVecFree(&top);
     return ok;
 }
 
-static int CollectPickedDieCuts(const ImposeLayers *layers, const ArtVec *selection, ArtVec *out)
+static int CollectPickedDieCuts(const ImposeLayers *layers, const ArtVec *selection, ArtVec *roots, ArtVec *out)
 {
-    ArtVec top = {0};
-    int ok = 1;
-    for (int i = 0; ok && i < selection->count; i++) {
+    for (int i = 0; i < selection->count; i++) {
         AIArtHandle art = selection->items[i];
-        if (IsUsableImposeArt(layers, art, 0)) ok = AppendImposeArt(&top, art);
+        if (!HasAncestorInVec(art, selection) && IsUsableImposeArt(layers, art, 0) &&
+            !AppendImposeArt(roots, art)) return 0;
     }
-    if (ok) ok = CollectImposeDieCuts(&top, layers, out);
-    ArtVecFree(&top);
-    return ok;
+    return CollectImposeDieCuts(roots, out);
 }
 
 static int LayerNameContains(const char *name, const char *const *words, int count)
@@ -3955,9 +4017,11 @@ static int CompareImposeSecondary(const void *left, const void *right)
     return cmp ? cmp : CompareImposePrimary(left, right);
 }
 
-static int SortSpatialItems(ImposeSlot *slots, int count, const char *order, int *rows, int *cols)
+static int SortSpatialItems(ImposeSlot *slots, int count, const char *order, int *rows, int *cols,
+                            int *regularGrid)
 {
     *rows = *cols = 0;
+    if (regularGrid) *regularGrid = 0;
     if (count == 0) return 1;
     int vertical = order[0] == 'v';
     int snake = strstr(order, "-snake-") != NULL;
@@ -3965,9 +4029,16 @@ static int SortSpatialItems(ImposeSlot *slots, int count, const char *order, int
     int reverseSecondary = strcmp(order, "h-rl-tb") == 0 || strcmp(order, "v-bt-lr") == 0;
     double *sizes = malloc((size_t)count * sizeof(*sizes));
     if (!sizes) return 0;
+    double smallestPrimary = slots[0].height, smallestSecondary = slots[0].width;
+    if (vertical) {
+        smallestPrimary = slots[0].width;
+        smallestSecondary = slots[0].height;
+    }
     for (int i = 0; i < count; i++) {
         ImposeSlot *slot = &slots[i];
         sizes[i] = vertical ? slot->width : slot->height;
+        smallestPrimary = fmin(smallestPrimary, sizes[i]);
+        smallestSecondary = fmin(smallestSecondary, vertical ? slot->height : slot->width);
         slot->primary = vertical ? slot->cx : -slot->cy;
         slot->secondary = vertical ? -slot->cy : slot->cx;
         if (reversePrimary) slot->primary = -slot->primary;
@@ -3980,22 +4051,49 @@ static int SortSpatialItems(ImposeSlot *slots, int count, const char *order, int
     free(sizes);
     qsort(slots, (size_t)count, sizeof(*slots), CompareImposePrimary);
 
-    int groups = 0, maxBand = 0;
+    double primaryAlignment = smallestPrimary * 0.1;
+    double secondaryAlignment = smallestSecondary * 0.1;
+    int groups = 0, maxBand = 0, firstBand = 0, aligned = 1;
     for (int start = 0; start < count;) {
         int end = start + 1;
         while (end < count && slots[end].primary - slots[start].primary <= tolerance) end++;
         int band = end - start;
-        if (snake && groups % 2) {
+        int reverseBand = snake && groups % 2;
+        if (regularGrid && slots[end - 1].primary - slots[start].primary > primaryAlignment) aligned = 0;
+        if (reverseBand) {
             for (int i = start; i < end; i++) slots[i].secondary = -slots[i].secondary;
         }
         qsort(slots + start, (size_t)band, sizeof(*slots), CompareImposeSecondary);
+        if (regularGrid && aligned) {
+            if (!groups) firstBand = band;
+            if (band != firstBand) aligned = 0;
+            for (int col = 0; aligned && col < band; col++) {
+                double center = reverseBand ? -slots[end - 1 - col].secondary : slots[start + col].secondary;
+                if (fabs(center - slots[col].secondary) > secondaryAlignment ||
+                    (col > 0 && slots[col].secondary - slots[col - 1].secondary <= secondaryAlignment)) aligned = 0;
+            }
+        }
         if (band > maxBand) maxBand = band;
         groups++;
         start = end;
     }
     *rows = vertical ? maxBand : groups;
     *cols = vertical ? groups : maxBand;
+    if (regularGrid) *regularGrid = aligned;
     return 1;
+}
+
+static int ImposeSourceIndex(const char *fill, int index, int dieCount, int itemCount, int bandSize)
+{
+    if (strcmp(fill, "cycle") == 0) return index % itemCount;
+    if (strcmp(fill, "group") == 0) return (int)((int64_t)index * itemCount / dieCount);
+    if (strcmp(fill, "row_repeat") == 0 && itemCount < dieCount) {
+        int groups = 1 + (itemCount - 1) / bandSize;
+        int band = index / bandSize;
+        int group = (int)((int64_t)band * groups / (dieCount / bandSize));
+        index = group * bandSize + index % bandSize;
+    }
+    return index < itemCount ? index : itemCount - 1;
 }
 
 static ImposeSlot *ReadImposeSlots(const ArtVec *vec)
@@ -4012,17 +4110,40 @@ static ImposeSlot *ReadImposeSlots(const ArtVec *vec)
     return slots;
 }
 
+static const char *ImposeOrientation(const ImposeSlot *slot)
+{
+    if (slot->width > slot->height * 1.05) return "landscape";
+    if (slot->height > slot->width * 1.05) return "portrait";
+    return "";
+}
+
+static const char *UniformImposeOrientation(const ImposeSlot *slots, int count)
+{
+    if (!slots || count == 0) return "";
+    const char *orientation = ImposeOrientation(&slots[0]);
+    for (int i = 1; *orientation && i < count; i++) {
+        if (strcmp(orientation, ImposeOrientation(&slots[i])) != 0) return "";
+    }
+    return orientation;
+}
+
 static void WriteImposeStatus(StrBuf *out, const ImposeLayers *layers,
                               const ImposeLayerInfo *die, const ImposeLayerInfo *item,
                               const ArtVec *dieCuts, const ArtVec *items, int objectMode,
-                              int pickedDieCount, int pickedItemCount)
+                              int pickedDieCount, int pickedItemCount, int selectionIsResult)
 {
-    int rows = 0, cols = 0;
+    int rows = 0, cols = 0, regularGrid = 0;
     ImposeSlot *slots = ReadImposeSlots(dieCuts);
-    if (slots) {
-        SortSpatialItems(slots, dieCuts->count, "h-lr-tb", &rows, &cols);
-        free(slots);
+    ImposeSlot *sources = ReadImposeSlots(items);
+    if (slots && SortSpatialItems(slots, dieCuts->count, "h-lr-tb", &rows, &cols, &regularGrid) && regularGrid) {
+        int verticalRows, verticalCols, verticalGrid;
+        regularGrid = SortSpatialItems(slots, dieCuts->count, "v-tb-lr", &verticalRows, &verticalCols, &verticalGrid) &&
+                      verticalGrid && rows == verticalRows && cols == verticalCols;
     }
+    const char *slotOrientation = UniformImposeOrientation(slots, dieCuts->count);
+    const char *itemOrientation = UniformImposeOrientation(sources, items->count);
+    free(slots);
+    free(sources);
     SbAppend(out, "{\"ok\":true,\"data\":{\"layers\":[");
     for (int i = 0; i < layers->count; i++) {
         const ImposeLayerInfo *layer = &layers->entries[i];
@@ -4040,6 +4161,10 @@ static void WriteImposeStatus(StrBuf *out, const ImposeLayers *layers,
     SbAppendJsonStr(out, item ? item->id : "");
     SbAppendFmt(out, ",\"sourceMode\":\"%s\",\"pickedDieCount\":%d,\"pickedItemCount\":%d",
         objectMode ? "object" : "layer", pickedDieCount, pickedItemCount);
+    SbAppendFmt(out, ",\"objectSource\":\"%s\",\"selectionIsResult\":%s,\"regularGrid\":%s,"
+        "\"slotOrientation\":\"%s\",\"itemOrientation\":\"%s\"",
+        g_imposeItemsManual ? "manual" : "auto", selectionIsResult ? "true" : "false",
+        regularGrid ? "true" : "false", slotOrientation, itemOrientation);
     SbAppendFmt(out, ",\"dieCount\":%d,\"itemCount\":%d,\"rows\":%d,\"cols\":%d,"
         "\"sameLayer\":%s,\"dieHidden\":%s,\"itemHidden\":%s,\"itemLocked\":%s,\"itemTemplate\":%s}}",
         dieCuts->count, items->count, rows, cols, die && die == item ? "true" : "false",
@@ -4050,9 +4175,9 @@ static void WriteImposeStatus(StrBuf *out, const ImposeLayers *layers,
 static AIRealMatrix MakeImposeMatrix(const ImposeSlot *src, const ImposeSlot *dst, const char *rotation)
 {
     AIRealMatrix mat = {1, 0, 0, 1, 0, 0};
-    int autoRotate = strcmp(rotation, "auto") == 0 &&
-        (src->width > src->height * 1.05 ? dst->height > dst->width * 1.05 :
-         src->height > src->width * 1.05 && dst->width > dst->height * 1.05);
+    const char *srcOrientation = ImposeOrientation(src), *dstOrientation = ImposeOrientation(dst);
+    int autoRotate = strcmp(rotation, "auto") == 0 && *srcOrientation && *dstOrientation &&
+        strcmp(srcOrientation, dstOrientation) != 0;
     if (autoRotate || strcmp(rotation, "90") == 0) mat = (AIRealMatrix){0, -1, 1, 0, 0, 0};
     else if (strcmp(rotation, "180") == 0) mat = (AIRealMatrix){-1, 0, 0, -1, 0, 0};
     else if (strcmp(rotation, "270") == 0) mat = (AIRealMatrix){0, 1, -1, 0, 0, 0};
@@ -4064,7 +4189,7 @@ static AIRealMatrix MakeImposeMatrix(const ImposeSlot *src, const ImposeSlot *ds
 typedef struct {
     int source;
     int move;
-    AIArtHandle result;
+    AIArtHandle dieAnchor;
     AIRealMatrix matrix;
 } ImposePlacement;
 
@@ -4079,7 +4204,8 @@ static void SetImposeUndoText(void)
     if (redo.fImpl) N.ustr->Destroy(&redo);
 }
 
-static void HandleImposeRun(const char *req, StrBuf *out, const ArtVec *dieCuts, const ArtVec *items)
+static void HandleImposeRun(const char *req, StrBuf *out, const ArtVec *dieCuts, const ArtVec *items,
+                            int reportResultSelection)
 {
     DWORD started = GetTickCount();
     int dieCount = dieCuts->count, itemCount = items->count;
@@ -4094,18 +4220,25 @@ static void HandleImposeRun(const char *req, StrBuf *out, const ArtVec *dieCuts,
     if (!JsonGetStr(req, "itemOrder", itemOrder, sizeof(itemOrder)) || !*itemOrder) strcpy(itemOrder, "pos_h");
     if (!JsonGetStr(req, "rotation", rotation, sizeof(rotation)) || !*rotation) strcpy(rotation, "0");
     int move = strcmp(placement, "copy") != 0;
-    int cycle = strcmp(fill, "cycle") == 0, group = strcmp(fill, "group") == 0;
-    int rows, cols, ignoredRows, ignoredCols;
-    int placeCount = cycle || group || dieCount < itemCount ? dieCount : itemCount;
+    int repeatBands = strcmp(fill, "row_repeat") == 0;
+    int fillsSlots = repeatBands || strcmp(fill, "tail") == 0 ||
+        strcmp(fill, "cycle") == 0 || strcmp(fill, "group") == 0;
+    int rows, cols, ignoredRows, ignoredCols, regularGrid;
+    int placeCount = fillsSlots || dieCount < itemCount ? dieCount : itemCount;
     ImposeSlot *slots = ReadImposeSlots(dieCuts);
     ImposeSlot *srcs = ReadImposeSlots(items);
     ImposePlacement *placements = calloc((size_t)placeCount, sizeof(*placements));
     int *remaining = calloc((size_t)itemCount, sizeof(*remaining));
-    if (!slots || !srcs || !placements || !remaining ||
-        !SortSpatialItems(slots, dieCount, order, &rows, &cols) ||
+    ArtVec results = { malloc((size_t)placeCount * sizeof(*results.items)), 0, placeCount };
+    if (!slots || !srcs || !placements || !remaining || !results.items ||
+        !SortSpatialItems(slots, dieCount, order, &rows, &cols, &regularGrid) ||
         (strcmp(itemOrder, "layer") != 0 && !SortSpatialItems(srcs, itemCount,
-            strcmp(itemOrder, "pos_v") == 0 ? "v-tb-lr" : "h-lr-tb", &ignoredRows, &ignoredCols))) {
+            strcmp(itemOrder, "pos_v") == 0 ? "v-tb-lr" : "h-lr-tb", &ignoredRows, &ignoredCols, NULL))) {
         SbAppend(out, "{\"ok\":false,\"error\":\"无法读取拼版边界，请检查图层内的对象。\"}");
+        goto done;
+    }
+    if (repeatBands && !regularGrid && itemCount < dieCount) {
+        SbAppend(out, "{\"ok\":false,\"error\":\"整行复排需要对齐且完整的刀线网格。\"}");
         goto done;
     }
     for (int i = 1; strcmp(itemOrder, "layer") == 0 && i < itemCount; i++) {
@@ -4120,12 +4253,19 @@ static void HandleImposeRun(const char *req, StrBuf *out, const ArtVec *dieCuts,
         srcs[j] = key;
     }
     int unused = itemCount;
+    int bandSize = order[0] == 'v' ? rows : cols;
     for (int i = 0; i < placeCount; i++) {
-        int source = i;
-        if (cycle) source = i % itemCount;
-        if (group) source = (int)((int64_t)i * itemCount / dieCount);
+        int source = ImposeSourceIndex(fill, i, dieCount, itemCount, bandSize);
         if (remaining[source]++ == 0) unused--;
         placements[i].source = source;
+        if (srcs[source].layer == slots[i].layer) {
+            AIArtHandle root = NULL;
+            if (N.art->GetFirstArtOfLayer(slots[i].layer, &root) != 0 || !root ||
+                !(placements[i].dieAnchor = FindLayerTopChild(slots[i].art, root))) {
+                SbAppend(out, "{\"ok\":false,\"error\":\"无法确认刀线在同图层中的叠放位置。\"}");
+                goto done;
+            }
+        }
         placements[i].matrix = MakeImposeMatrix(&srcs[source], &slots[i], rotation);
     }
     SetImposeUndoText();
@@ -4133,38 +4273,48 @@ static void HandleImposeRun(const char *req, StrBuf *out, const ArtVec *dieCuts,
     AIErr err = 0;
     for (int i = 0; i < placeCount; i++) {
         ImposePlacement *next = &placements[i];
-        const ImposeSlot *src = &srcs[next->source], *dst = &slots[i];
+        const ImposeSlot *src = &srcs[next->source];
         next->move = move && remaining[next->source] == 1;
         remaining[next->source]--;
-        int sameLayer = src->layer == dst->layer;
+        /* 从外部叠在刀线组下方，避免结果进入刀线组。 */
+        AIArtHandle dieAnchor = next->dieAnchor;
+        int attemptedChange = 0;
         AIArtHandle target = src->art;
         if (next->move) {
-            if (sameLayer) {
+            if (dieAnchor) {
                 short orderResult = 0;
-                err = N.art->GetArtOrder(target, dst->art, &orderResult);
-                if (!err && orderResult == kFirstBeforeSecond) err = N.art->ReorderArt(target, kPlaceBelow, dst->art);
+                err = N.art->GetArtOrder(target, dieAnchor, &orderResult);
+                if (!err && orderResult == kFirstBeforeSecond) {
+                    attemptedChange = 1;
+                    err = N.art->ReorderArt(target, kPlaceBelow, dieAnchor);
+                }
             }
         } else {
             target = NULL;
-            err = N.art->DuplicateArt(src->art, sameLayer ? kPlaceBelow : kPlaceAbove,
-                sameLayer ? dst->art : src->art, &target);
+            err = N.art->DuplicateArt(src->art, dieAnchor ? kPlaceBelow : kPlaceAbove,
+                dieAnchor ? dieAnchor : src->art, &target);
             if (!err && !target) err = -1;
         }
         AIRealMatrix *mat = &next->matrix;
         if (!err && (mat->a != 1.0 || fabs(mat->tx) > 1e-4 || fabs(mat->ty) > 1e-4)) {
+            attemptedChange = 1;
             err = TranslateArtRecursive(target, mat, 0);
         }
         if (err) {
-            if (!next->move && target) N.art->DisposeArt(target);
+            if (next->move && attemptedChange) results.items[results.count++] = target;
+            else if (!next->move && target) N.art->DisposeArt(target);
             break;
         }
-        next->result = target;
+        results.items[results.count++] = target;
         placed++;
         moved += next->move;
     }
-    if (placed) {
+    if (results.count) {
+        ArtVecFree(&g_imposeResults);
+        g_imposeResults = results;
+        results = (ArtVec){0};
         N.match->DeselectAll();
-        for (int i = 0; i < placed; i++) SelectArtRecursive(placements[i].result);
+        for (int i = 0; i < g_imposeResults.count; i++) SelectArtRecursive(g_imposeResults.items[i]);
     }
     N.doc->RedrawDocument();
     if (err) {
@@ -4172,14 +4322,36 @@ static void HandleImposeRun(const char *req, StrBuf *out, const ArtVec *dieCuts,
             placed + 1, (unsigned)err, placed);
     } else {
         SbAppendFmt(out, "{\"ok\":true,\"data\":{\"placed\":%d,\"moved\":%d,\"copied\":%d,\"emptySlots\":%d,"
-            "\"unusedItems\":%d,\"rows\":%d,\"cols\":%d,\"elapsedMs\":%lu}}",
-            placed, moved, placed - moved, dieCount - placed, unused, rows, cols, GetTickCount() - started);
+            "\"unusedItems\":%d,\"rows\":%d,\"cols\":%d,\"selectionIsResult\":%s,\"elapsedMs\":%lu}}",
+            placed, moved, placed - moved, dieCount - placed, unused, rows, cols,
+            reportResultSelection ? "true" : "false", GetTickCount() - started);
     }
 done:
+    ArtVecFree(&results);
     free(remaining);
     free(placements);
     free(srcs);
     free(slots);
+}
+
+static int IsImposeResultSelection(const ArtVec *selection)
+{
+    if (!selection->count || !g_imposeResults.count) return 0;
+    for (int i = 0; i < selection->count; i++) {
+        AIArtHandle art = selection->items[i];
+        if (!ArtVecContains(&g_imposeResults, art) && !HasAncestorInVec(art, &g_imposeResults)) return 0;
+    }
+    return 1;
+}
+
+static int CollectImposeSelectedItems(const ImposeLayers *layers, const ArtVec *selection, ArtVec *out)
+{
+    for (int i = 0; i < selection->count; i++) {
+        AIArtHandle art = selection->items[i];
+        if (!HasAncestorInVec(art, selection) && IsUsableImposeArt(layers, art, 1) &&
+            !AppendImposeArt(out, art)) return 0;
+    }
+    return 1;
 }
 
 static void HandleImpose(const char *action, const char *req, StrBuf *out)
@@ -4201,61 +4373,77 @@ static void HandleImpose(const char *action, const char *req, StrBuf *out)
     int objectMode = pickDies || pickItems || clearObject || strcmp(sourceMode, "object") == 0;
     int changedDoc = doc != g_imposeDoc;
     ImposeLayers layers = {0};
-    ArtVec dieCuts = {0}, items = {0}, selection = {0};
+    ArtVec dieCuts = {0}, dieRoots = {0}, items = {0}, selection = {0};
     const char *layerChanged = "所选图层已变更或文档已切换，请重新核对图层后再拼版。";
     const char *error = objectMode ? "文档已切换，请重新设置刀线格位和拼版对象后再拼版。" : layerChanged;
     if (changedDoc) {
         ClearImposePicked();
-        if (run) goto done;
         g_imposeDoc = doc;
+        if (run) goto done;
     }
     error = "无法读取文档图层，请刷新后重试。";
     if (!CollectImposeLayers(doc, &layers)) goto done;
     error = "无法读取拼版格位或对象，请刷新后重试。";
 
     if (objectMode) {
-        if (pickDies || pickItems) CollectTopSelectedArts(&selection);
+        CollectTopSelectedArts(&selection);
+        int selectionIsResult = IsImposeResultSelection(&selection);
         if (clearObject) {
-            ClearImposePicked();
+            ClearImposeObjectSources();
         } else if (pickDies) {
-            if (!CollectPickedDieCuts(&layers, &selection, &dieCuts)) goto done;
+            if (!CollectPickedDieCuts(&layers, &selection, &dieRoots, &dieCuts)) goto done;
             if (!dieCuts.count) {
                 error = "请先在画布中选中闭合刀线或格位对象。";
                 goto done;
             }
-            if (!PruneImposePicked(&layers, &g_imposePickedItems, 1, &items)) goto done;
-            RemoveImposeOverlap(&items, &dieCuts);
-            if (items.count) memcpy(g_imposePickedItems.items, items.items, (size_t)items.count * sizeof(*items.items));
-            g_imposePickedItems.count = items.count;
-        } else if (pickItems) {
-            for (int i = 0; i < selection.count; i++) {
-                AIArtHandle art = selection.items[i];
-                if (IsUsableImposeArt(&layers, art, 1) && !AppendImposeArt(&items, art)) goto done;
-            }
-            if (!items.count) {
-                error = "请先在画布中选中要拼版的可见、未锁定对象。";
-                goto done;
-            }
-            if (!PruneImposePicked(&layers, &g_imposePickedDies, 0, &dieCuts)) goto done;
-            RemoveImposeOverlap(&items, &dieCuts);
-            if (!items.count) {
-                error = "当前选中的是已设刀线，请选中要拼版的图稿对象。";
-                goto done;
+            if (g_imposePickedDies.count) {
+                ArtVecFree(&g_imposePickedItems);
+                g_imposeItemsManual = 0;
             }
         } else {
             if (!PruneImposePicked(&layers, &g_imposePickedDies, 0, &dieCuts) ||
-                !PruneImposePicked(&layers, &g_imposePickedItems, 1, &items)) goto done;
-            RemoveImposeOverlap(&items, &dieCuts);
+                !PruneImposePicked(&layers, &g_imposePickedDieRoots, 0, &dieRoots)) goto done;
+            if (!dieCuts.count || !dieRoots.count) {
+                ArtVecFree(&g_imposePickedDies);
+                ArtVecFree(&g_imposePickedDieRoots);
+                dieCuts.count = dieRoots.count = 0;
+            }
         }
+        if (!clearObject && g_imposeItemsManual && !pickItems) {
+            if (!PruneImposePicked(&layers, &g_imposePickedItems, 1, &items)) goto done;
+            int excluded = RemoveImposeOverlap(&items, &dieCuts);
+            excluded += RemoveImposeOverlap(&items, &dieRoots);
+            if (excluded) {
+                ArtVecFree(&g_imposePickedItems);
+                items.count = 0;
+            }
+        } else if (pickItems || (dieCuts.count && !selectionIsResult)) {
+            if (!CollectImposeSelectedItems(&layers, &selection, &items)) goto done;
+            int excluded = RemoveImposeOverlap(&items, &dieCuts);
+            excluded += RemoveImposeOverlap(&items, &dieRoots);
+            if (pickItems && !items.count) {
+                error = excluded ? "当前选中的是已识别刀线，请选中要拼版的图稿对象。" :
+                    "请先在画布中选中要拼版的可见、未锁定对象。";
+                goto done;
+            }
+        }
+        if (pickItems) g_imposeItemsManual = 1;
+        selectionIsResult = !g_imposeItemsManual && selectionIsResult;
         error = NULL;
-        if (!run) WriteImposeStatus(out, &layers, NULL, NULL, &dieCuts, &items, 1, dieCuts.count, items.count);
-        else if (!dieCuts.count) error = "请先在画布中选中刀线并点击「设为刀线格位」。";
-        else if (!items.count) error = "请先在画布中选中图稿并点击「设为拼版对象」。";
-        else HandleImposeRun(req, out, &dieCuts, &items);
+        if (!run) WriteImposeStatus(out, &layers, NULL, NULL, &dieCuts, &items, 1,
+            dieCuts.count, g_imposeItemsManual ? items.count : 0, selectionIsResult);
+        else if (!dieCuts.count) error = "请先在画布中选中刀线并点击「识别刀线」。";
+        else if (selectionIsResult) error = "当前选中的是刚拼版的结果，请重新框选要拼版的对象。";
+        else if (!items.count) error = g_imposeItemsManual ? "已识别对象失效，请重新识别对象。" :
+            "请先在画布中选中要拼版的图稿对象。";
+        else HandleImposeRun(req, out, &dieCuts, &items, !g_imposeItemsManual);
         if (pickDies) {
             ArtVecFree(&g_imposePickedDies);
+            ArtVecFree(&g_imposePickedDieRoots);
             g_imposePickedDies = dieCuts;
+            g_imposePickedDieRoots = dieRoots;
             dieCuts = (ArtVec){0};
+            dieRoots = (ArtVec){0};
         } else if (pickItems) {
             ArtVecFree(&g_imposePickedItems);
             g_imposePickedItems = items;
@@ -4292,10 +4480,10 @@ static void HandleImpose(const char *action, const char *req, StrBuf *out)
     }
     error = NULL;
     if (!run) WriteImposeStatus(out, &layers, die, item, &dieCuts, &items, 0,
-        g_imposePickedDies.count, g_imposePickedItems.count);
+        g_imposePickedDies.count, g_imposePickedItems.count, 0);
     else if (!dieCuts.count) error = "刀线图层没有可用格位。";
     else if (!items.count) error = "对象图层没有可用的拼版对象。";
-    else HandleImposeRun(req, out, &dieCuts, &items);
+    else HandleImposeRun(req, out, &dieCuts, &items, 0);
 
 done:
     if (error) {
@@ -4305,6 +4493,7 @@ done:
     }
     ArtVecFree(&selection);
     ArtVecFree(&dieCuts);
+    ArtVecFree(&dieRoots);
     ArtVecFree(&items);
     free(layers.entries);
 }
