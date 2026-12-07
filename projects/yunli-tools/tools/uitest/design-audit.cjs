@@ -199,10 +199,12 @@ async function routeAssets(page) {
     }, { value, notify });
 
     await goldSpot.check();
+    assert.ok(await state.locator("#mk-adapt").isChecked(), "无选区时默认勾选自适应画板");
     await setMarkState("selected");
     await markStatus.filter({hasText:"已选中对象，按选区生成。"}).waitFor();
     assert.ok(await state.locator("#mk-hot").isDisabled());
     assert.ok(await state.locator("#mk-adapt").isDisabled());
+    assert.ok(!(await state.locator("#mk-adapt").isChecked()), "选中对象时应取消自适应画板");
     assert.equal(await state.locator('#mk-spots input[data-name="局部UV"]').count(), 1);
     assert.ok(await goldSpot.isChecked(), "同一文档更新专色列表时应保留勾选");
     assert.equal(await state.locator("#mk-size").inputValue(), "8");
@@ -212,6 +214,47 @@ async function routeAssets(page) {
     await markStatus.filter({hasText:"按画板生成。"}).waitFor();
     assert.ok(await state.locator("#mk-hot").isEnabled());
     assert.ok(await state.locator("#mk-adapt").isEnabled());
+    assert.ok(await state.locator("#mk-adapt").isChecked(), "取消选区后应恢复自适应画板勾选");
+
+    // 内侧会临时锁定自适应画板与印刷角线，回到外侧后恢复原勾选。
+    const markSide = state.locator("#mk-side");
+    assert.ok(await state.locator("#mk-corner").isChecked());
+    await markSide.selectOption("in");
+    assert.ok(await state.locator("#mk-adapt").isDisabled());
+    assert.ok(await state.locator("#mk-corner").isDisabled());
+    assert.ok(!(await state.locator("#mk-adapt").isChecked()));
+    assert.ok(!(await state.locator("#mk-corner").isChecked()));
+    await markSide.selectOption("out");
+    assert.ok(await state.locator("#mk-adapt").isEnabled());
+    assert.ok(await state.locator("#mk-corner").isEnabled());
+    assert.ok(await state.locator("#mk-adapt").isChecked(), "回到外侧后应恢复自适应画板");
+    assert.ok(await state.locator("#mk-corner").isChecked(), "回到外侧后应恢复印刷角线");
+
+    // 冷烫标记与其白墨图层成组记忆，解除选区锁定后一起恢复。
+    await state.locator("#mk-hot").check();
+    assert.ok(await state.locator("#mk-white").isEnabled());
+    await state.locator("#mk-white").check();
+    await setMarkState("selected");
+    await markStatus.filter({hasText:"已选中对象，按选区生成。"}).waitFor();
+    assert.ok(!(await state.locator("#mk-hot").isChecked()));
+    assert.ok(!(await state.locator("#mk-white").isChecked()));
+    await setMarkState("");
+    await markStatus.filter({hasText:"按画板生成。"}).waitFor();
+    assert.ok(await state.locator("#mk-hot").isChecked(), "取消选区后应恢复冷烫标记");
+    assert.ok(await state.locator("#mk-white").isChecked(), "取消选区后应恢复白墨图层");
+    await state.locator("#mk-hot").uncheck();
+    assert.ok(await state.locator("#mk-white").isDisabled());
+    await state.locator("#mk-hot").check();
+    assert.ok(!(await state.locator("#mk-white").isChecked()), "重新勾选冷烫时不自动启用白墨");
+
+    // 用户手动关闭自适应画板后，选区状态切换不应把它重新打开。
+    await state.locator("#mk-adapt").uncheck();
+    await setMarkState("selected");
+    await markStatus.filter({hasText:"已选中对象，按选区生成。"}).waitFor();
+    await setMarkState("");
+    await markStatus.filter({hasText:"按画板生成。"}).waitFor();
+    assert.ok(!(await state.locator("#mk-adapt").isChecked()), "不应覆盖用户手动关闭的自适应画板");
+    await state.locator("#mk-adapt").check();
     await setMarkState("empty");
     await state.locator("#marks-status.err").filter({hasText:"请先打开文档。"}).waitFor();
     assert.ok(await markRun.isDisabled());

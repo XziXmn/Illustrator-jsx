@@ -21,6 +21,13 @@
   var processes = ["无", "烫金", "烫银", "UV1", "UV2", "UV3", "UV4", "UV5"];
 
   function $(id) { return document.getElementById(id); }
+  // 选区/内侧会临时锁定这些选项；记住用户偏好，解除约束后恢复原勾选。
+  var markPrefs = {
+    adapt: $("mk-adapt").checked,
+    corner: $("mk-corner").checked,
+    hot: $("mk-hot").checked,
+    white: $("mk-white").checked
+  };
   function setStatus(id, text, kind) {
     var el = $(id);
     el.textContent = text;
@@ -33,17 +40,18 @@
   }
 
   function syncMarkLocks() {
-    var selection = doc && doc.selection > 0;
+    var selection = Boolean(doc && doc.selection > 0);
     var inside = $("mk-side").value === "in";
-    var hot = $("mk-hot").checked && !selection;
+    var hot = !selection && markPrefs.hot;
     $("mk-hot").disabled = selection;
-    if (selection) $("mk-hot").checked = false;
+    $("mk-hot").checked = hot;
     $("mk-white").disabled = !hot;
-    if (!hot) $("mk-white").checked = false;
-    $("mk-adapt").disabled = selection || inside;
-    if (selection || inside) $("mk-adapt").checked = false;
+    $("mk-white").checked = hot && markPrefs.white;
+    var adaptLocked = selection || inside;
+    $("mk-adapt").disabled = adaptLocked;
+    $("mk-adapt").checked = !adaptLocked && markPrefs.adapt;
     $("mk-corner").disabled = inside;
-    if (inside) $("mk-corner").checked = false;
+    $("mk-corner").checked = !inside && markPrefs.corner;
     var bisectOn = $("mk-bisect").checked;
     var infoOn = $("mk-info").checked;
     var sepOn = $("mk-sep").checked;
@@ -584,7 +592,15 @@
     });
   }
 
-  ["mk-side", "mk-hot", "mk-bisect", "mk-info", "mk-sep"].forEach(function (id) {
+  $("mk-hot").addEventListener("change", function () {
+    markPrefs.hot = this.checked;
+    if (!this.checked) markPrefs.white = false;
+    syncMarkLocks();
+  });
+  $("mk-adapt").addEventListener("change", function () { markPrefs.adapt = this.checked; });
+  $("mk-corner").addEventListener("change", function () { markPrefs.corner = this.checked; });
+  $("mk-white").addEventListener("change", function () { markPrefs.white = this.checked; });
+  ["mk-side", "mk-bisect", "mk-info", "mk-sep"].forEach(function (id) {
     $(id).addEventListener("change", syncMarkLocks);
   });
   $("mk-align").addEventListener("change", function () {
