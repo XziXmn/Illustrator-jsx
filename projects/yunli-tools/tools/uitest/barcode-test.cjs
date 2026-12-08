@@ -636,13 +636,14 @@ function buildPsScript(outDir) {
   const L = [];
   L.push("[Console]::OutputEncoding = [Text.Encoding]::UTF8");
   L.push("$ErrorActionPreference='Stop'");
-  L.push("Add-Type -AssemblyName System.Web.Extensions");
   L.push("$asm = [Reflection.Assembly]::LoadFrom(" + psQuote(CORE_EXE) + ")");
   L.push("$type = $asm.GetType('YunLi.Core.BarcodeEngine')");
   L.push("if (-not $type) { throw 'BarcodeEngine type not found' }");
-  L.push("$ser = New-Object System.Web.Script.Serialization.JavaScriptSerializer");
-  L.push("$ser.MaxJsonLength = 2147483647");
-  L.push("function To-BcPayload([string]$json) { return [System.Collections.Generic.Dictionary[string,object]]$ser.DeserializeObject($json) }");
+  // 必须走核心真实的 Json.Object(): JavaScriptSerializer 泛型反序列化会把数组变成
+  // ArrayList, 用 DeserializeObject 会错给 object[], 掩盖“导出空白”这类真 Bug。
+  L.push("$jsonType = $asm.GetType('YunLi.Core.Json')");
+  L.push("$jsonObject = $jsonType.GetMethod('Object')");
+  L.push("function To-BcPayload([string]$json) { return [System.Collections.Generic.Dictionary[string,object]]$jsonObject.Invoke($null, @($json)) }");
   L.push("$export = $type.GetMethod('ExportFiles')");
   L.push("$readTable = $type.GetMethod('ReadTable')");
   L.push("$listFonts = $type.GetMethod('ListFonts')");
@@ -680,7 +681,19 @@ function buildPsScript(outDir) {
   L.push("Write-Output ('CSV ' + $cs['rows'].Count + ' ' + $cs['headers'].Count + ' ' + $cs['rows'][0][1])");
 
   L.push("$fonts = $listFonts.Invoke($null, @())");
-  L.push("Write-Output ('FONTS ' + $fonts['fonts'].Count)");
+  L.push("Write-Output ('FONTS ' + $fonts['fonts'].Count + ' ' + $(if ([string]::IsNullOrEmpty([string]$fonts['desktop'])) { 'NODESKTOP' } else { 'HASDESKTOP' }))");
+  // PNG/JPG 抽检: 用 System.Drawing 统计非白像素, 防止空白图蒙混过关。
+  // 透明像素 ARGB=(0,0,0,0), 必须先按 alpha 排除, 否则透明底会被误算成着墨。
+  L.push("Add-Type -AssemblyName System.Drawing");
+  L.push("function Test-Ink([string]$png) { $b = New-Object System.Drawing.Bitmap($png); $ink = 0; $stepX = [Math]::Max(1, [int]($b.Width / 200)); $stepY = [Math]::Max(1, [int]($b.Height / 200)); for ($y = 0; $y -lt $b.Height; $y += $stepY) { for ($x = 0; $x -lt $b.Width; $x += $stepX) { $c = $b.GetPixel($x, $y); if ($c.A -ge 128 -and ($c.R -lt 200 -or $c.G -lt 200 -or $c.B -lt 200)) { $ink++ } } }; $b.Dispose(); return $ink }");
+  // 索引 0 是 SVG, 不是位图; 位图从 1 开始。
+  [1, 2, 3, 4, 5].forEach((idx) => {
+    L.push("Write-Output ('INK " + idx + " ' + (Test-Ink $r" + idx + "['files'][0]['path']))");
+  });
+  L.push("$qpdf = " + psQuote(path.join(ROOT, "dist", "payload", "assets", "tools", "qpdf", "qpdf.exe")));
+  [6, 7, 8].forEach((idx) => {
+    L.push("if (Test-Path -LiteralPath $qpdf) { & $qpdf --check $r" + idx + "['files'][0]['path'] *> $null; Write-Output ('QPDF " + idx + " ' + $LASTEXITCODE) } else { Write-Output ('QPDF " + idx + " SKIP') }");
+  });
 
   return L.join("\r\n");
 }
@@ -739,8 +752,9 @@ function testCore() {
 
     if (exp.ext === "svg") {
       const text = buf.toString("utf8");
-      check("核心 svg 含条码矩形", /<rect /.test(text));
-      check("核心 svg 含路径", /<path /.test(text));
+      const rectCount = (text.match(/<rect /g) || []).length;
+      check("核心 svg 含多条条码矩形", rectCount >= 3, "rect 数 " + rectCount);
+      check("核心 svg 含偶偶填充路径", /<path fill-rule="evenodd"/.test(text));
       check("核心 svg 含文字", /<text /.test(text));
     }
     if (exp.ext === "png") {
@@ -755,6 +769,12 @@ function testCore() {
         check("核心 " + exp.label + " 尺寸合理", w > 0 && h > 0, w + "x" + h);
       }
     }
+    if (key === 6 || key === 7) {
+      const text = buf.toString("latin1");
+      // 背景 1 个 re f, 条码至少 2 条 re f 才算真正画出条形。
+      const fills = (text.match(/re f/g) || []).length;
+      check("核心 " + exp.label + " 含条码矩形填充", fills >= 3, "re f 数 " + fills);
+    }
     if (key === 7) {
       const text = buf.toString("latin1");
       const pageCount = (text.match(/\/Type \/Page\b/g) || []).length;
@@ -763,7 +783,9 @@ function testCore() {
     if (key === 8) {
       const text = buf.toString("latin1");
       check("核心 pdf/layout+中文 含曲线操作", / c\r?\n/.test(text), "未找到贝塞尔曲线");
-      check("核心 pdf/layout+中文 含填充", /(^|\n)f\r?\n/.test(text));
+      check("核心 pdf/layout+中文 含偶偶填充", /(^|\n)f\*\r?\n/.test(text));
+      const fills = (text.match(/re f/g) || []).length;
+      check("核心 pdf/layout+中文 含条码矩形填充", fills >= 4, "re f 数 " + fills);
     }
     if (exp.ext === "xlsx") {
       check("核心 xlsx 体积合理", buf.length > 1000, buf.length + " 字节");
@@ -785,6 +807,28 @@ function testCore() {
     csvLine && /^CSV 2 3 牛皮纸袋,大号$/.test(csvLine.trim()), csvLine || "无");
   const fontLine = lines.filter((l) => l.startsWith("FONTS "))[0];
   check("核心 ListFonts 返回字体", fontLine && Number(fontLine.split(" ")[1]) > 0, fontLine || "无");
+  check("核心 ListFonts 带默认桌面目录", fontLine && /HASDESKTOP$/.test(fontLine.trim()), fontLine || "无");
+
+  // 抗空白回归: PNG 必须有非白像素, PDF 必须通过 qpdf 结构校验。
+  const ink = {};
+  lines.forEach((line) => {
+    const m = /^INK (\d+) (\d+)$/.exec(line.trim());
+    if (m) ink[Number(m[1])] = Number(m[2]);
+  });
+  [[1, "png/single"], [2, "png/layout/fit+透明"], [3, "png/layout/stretch"], [4, "png/layout/crop"], [5, "jpg/single"]].forEach((pair) => {
+    const id = pair[0];
+    check("核心 " + pair[1] + " 有实际着墨像素", ink[id] !== undefined && ink[id] > 50, "ink=" + ink[id]);
+  });
+  const qpdf = {};
+  lines.forEach((line) => {
+    const m = /^QPDF (\d+) (\S+)$/.exec(line.trim());
+    if (m) qpdf[Number(m[1])] = m[2];
+  });
+  [6, 7, 8].forEach((id) => {
+    const code = qpdf[id];
+    if (code === "SKIP") return;
+    check("核心 pdf case" + id + " 通过 qpdf --check", code === "0", "exit=" + code);
+  });
 
   try { fs.rmSync(outDir, { recursive: true, force: true }); } catch (e) {}
 }

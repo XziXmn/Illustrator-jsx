@@ -113,18 +113,24 @@
     docPath: "",
     spots: [],
     selection: 0,
-    ready: false
+    ready: false,
+    // 用户手动改过导出目录后, 不再自动覆盖。
+    dirTouched: false,
+    busy: false
   };
 
   function hasBridge() {
     return !!(window.YunLiTool && window.chrome && window.chrome.webview);
   }
 
-  function setStatus(text, kind) {
+  function setStatus(text, kind, reveal) {
     var el = $("bc-status");
     if (!el) return;
     el.textContent = text;
     el.className = "status" + (kind === "err" ? " is-error" : "");
+    // 导出操作在页面底部触发, 窄窗时状态行可能滚出视口;
+    // 仅显式要求时滚动, 避免每次输入重绘预览都抢走滚动位置。
+    if (reveal) { try { el.scrollIntoView({ block: "nearest" }); } catch (e) {} }
   }
 
   // ---------- 编码 ----------
@@ -953,7 +959,7 @@
 
     if (vec) setStatus("离线矢量编码就绪：" + items.length + " 条 " + def.label + "。", "");
     else setStatus(error, "err");
-    $("bc-run").disabled = !items.length;
+    $("bc-run").disabled = !items.length || state.busy;
     updateNamePreview();
   }
 
@@ -986,7 +992,8 @@
       state.selection = data.selection || 0;
       state.ready = true;
       populateSpots(state.spots);
-      if (!$("bc-exp-dir").value) {
+      // 未手动指定目录时, 跟随当前文档放到同级 Barcode 子目录。
+      if (!state.dirTouched) {
         var dir = state.docPath ? state.docPath.replace(/[\\/][^\\/]+$/, "") : (data.desktop || "");
         if (dir) $("bc-exp-dir").value = dir + "\\Barcode";
       }
@@ -999,6 +1006,10 @@
     window.YunLiTool.request("barcodeFonts").then(function (data) {
       var list = (data && data.fonts && data.fonts.length) ? data.fonts : [];
       populateFonts(list.concat(FONT_FALLBACK));
+      // 未打开文档时也给出默认导出目录, 避免点导出才报“请先选择导出文件夹”。
+      if (!state.dirTouched && !$("bc-exp-dir").value && data && data.desktop) {
+        $("bc-exp-dir").value = data.desktop + "\\Barcode";
+      }
       renderPreview();
     }).catch(function () { populateFonts(FONT_FALLBACK); });
   }
@@ -1136,6 +1147,12 @@
     };
   }
 
+  function setBusy(busy) {
+    state.busy = !!busy;
+    var btn = $("bc-run");
+    if (btn) btn.disabled = !!busy || !getItems().length;
+  }
+
   function runToAi(vectors) {
     var payload = {
       items: vectors,
@@ -1145,16 +1162,22 @@
       gapY: Math.max(0, Number($("bc-ai-gapy").value) || 0),
       style: payloadCommon()
     };
-    setStatus("正在写入 Illustrator 文档…", "");
+    setStatus("正在写入 Illustrator 文档…", "", true);
+    setBusy(true);
     return window.YunLiTool.request("barcodeRunAi", payload).then(function (data) {
       var count = data && data.count !== undefined ? data.count : vectors.length;
-      setStatus("已生成 " + count + " 个条码到「" + ((data && data.layer) || "当前图层") + "」，可用 Ctrl+Z 撤回。", "");
-    });
+      setStatus("已生成 " + count + " 个条码到「" + ((data && data.layer) || "当前图层") + "」，可用 Ctrl+Z 撤回。", "", true);
+    }).then(function () { setBusy(false); }, function (e) { setBusy(false); throw e; });
   }
 
   function runToFiles(vectors) {
     var dir = ($("bc-exp-dir").value || "").trim();
-    if (!dir) { setStatus("请先选择导出文件夹。", "err"); return Promise.resolve(); }
+    if (!dir) {
+      setStatus("请先选择导出文件夹。", "err", true);
+      var input = $("bc-exp-dir");
+      if (input) input.focus();
+      return Promise.resolve();
+    }
     var payload = {
       items: vectors,
       mode: $("bc-exp-mode").value,
@@ -1175,28 +1198,29 @@
       tableInfo: state.table ? { headers: state.table.headers, rows: state.table.rows } : null
     };
     setStatus("正在导出 " + String(payload.format).toUpperCase() + "…", "");
+    setBusy(true);
     return window.YunLiTool.request("barcodeExportFiles", payload).then(function (data) {
       var count = data && data.count !== undefined ? data.count : 0;
-      setStatus("导出完成：" + count + " 个文件已写入 " + dir + "。", "");
-    });
+      setStatus("导出完成：" + count + " 个文件已写入 " + dir + "。", "", true);
+    }).then(function () { setBusy(false); }, function (e) { setBusy(false); throw e; });
   }
 
   function run() {
     var items = getItems();
-    if (!items.length) { setStatus("请先输入条码内容。", "err"); return; }
+    if (!items.length) { setStatus("请先输入条码内容。", "err", true); return; }
     if (!hasBridge()) {
-      setStatus("独立预览模式：写入文档与导出需要在 Illustrator 面板中执行。", "err");
+      setStatus("独立预览模式：写入文档与导出需要在 Illustrator 面板中执行。", "err", true);
       return;
     }
     var gathered = collectVectors();
     if (gathered.errors.length) {
-      setStatus("有 " + gathered.errors.length + " 条无法编码，首条错误：" + gathered.errors[0], "err");
+      setStatus("有 " + gathered.errors.length + " 条无法编码，首条错误：" + gathered.errors[0], "err", true);
       return;
     }
     if (getRadio("bc-dest") === "ai") {
-      runToAi(gathered.vectors).catch(function (e) { setStatus(e.message || "写入文档失败。", "err"); });
+      runToAi(gathered.vectors).catch(function (e) { setStatus(e.message || "写入文档失败。", "err", true); });
     } else {
-      runToFiles(gathered.vectors).catch(function (e) { setStatus(e.message || "导出失败。", "err"); });
+      runToFiles(gathered.vectors).catch(function (e) { setStatus(e.message || "导出失败。", "err", true); });
     }
   }
 
@@ -1396,10 +1420,11 @@
       updateNamePreview();
     });
   }
+  $("bc-exp-dir").addEventListener("input", function () { state.dirTouched = true; });
   $("bc-exp-browse").addEventListener("click", function () {
     if (!hasBridge()) { setStatus("选择目录需要在 Illustrator 面板中执行。", "err"); return; }
     window.YunLiTool.request("pickFolder").then(function (data) {
-      if (data && data.path) { $("bc-exp-dir").value = data.path; renderPreview(); }
+      if (data && data.path) { $("bc-exp-dir").value = data.path; state.dirTouched = true; renderPreview(); }
     }).catch(function (e) { setStatus(e.message || "无法选择目录。", "err"); });
   });
   $("bc-run").addEventListener("click", run);
@@ -1407,6 +1432,12 @@
   window.addEventListener("yunli:selectionChanged", function () {
     var view = $("view-barcode");
     if (view && !view.hidden) refreshDocument();
+  });
+
+  // 从工作台切回条码页时刷新文档路径与专色, 避免沿用上次打开的文档。
+  window.addEventListener("hashchange", function () {
+    var view = $("view-barcode");
+    if (view && !view.hidden && hasBridge()) refreshDocument();
   });
 
   updateRulePreview();

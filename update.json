@@ -1,14 +1,14 @@
 {
-    "version":  "0.5.0",
-    "tag":  "yunli-v0.5.0",
+    "version":  "0.5.1",
+    "tag":  "yunli-v0.5.1",
     "asset":  "YunLiTools.aip",
-    "sha256":  "921814ae157d235d57132f72d4e7c26d76d94e270546598b5cb09b6fe93dd0bf",
+    "sha256":  "36663e3201f5d63f6b4b15c0c52c40c8fb53c8e4966eb3e3c3eddba04d529974",
     "shellVersion":  2,
     "hot":  {
-                "asset":  "YunLiHot-0.5.0.zip",
-                "sha256":  "019fa670c3828379517c80f1e8f43d0a2bddf00b02998d64640aa76cf97d5872",
+                "asset":  "YunLiHot-0.5.1.zip",
+                "sha256":  "3f65b5704c1cc7ea32a7bff8d176860870669272667f729fe54eb98438ed5c35",
                 "minShell":  2
             },
-    "notes":  "新增离线一维条码生成模块，内置 10 组 60 种常用码制实时矢量预览，支持批量手动/规则/表格导入/图片识码、6 方位附加文字、自定义下拉控件、写入当前 AI 文档（K100/专色/自定义色/转曲/网格排版）及批量导出 AI/PSD/PDF/SVG/PNG/JPG/XLSX。",
+    "notes":  "修复条码生成模块导出 PDF/SVG/PNG/JPG 为空白的问题（兼容核心反序列化的 ArrayList 数组结构），补充字体粗斜体回退、PDF 文字偶偶填充与 UTF-8 长度计算及一页一码文件名变量；导出目录默认随当前文档或桌面自动填充，防重复点击并优化状态提示可见性。",
     "published":  "2026-12-08"
 }

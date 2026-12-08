@@ -53,7 +53,14 @@ namespace YunLi.Core
                 // 字体枚举失败不影响条码编码本身。
             }
             names.Sort(StringComparer.CurrentCultureIgnoreCase);
-            return new Dictionary<string, object> { { "fonts", names.ToArray() } };
+            // desktop 让未打开文档时面板也能给出默认导出目录。
+            string desktop = "";
+            try { desktop = Environment.GetFolderPath(Environment.SpecialFolder.DesktopDirectory); }
+            catch (Exception) { }
+            return new Dictionary<string, object> {
+                { "fonts", names.ToArray() },
+                { "desktop", desktop }
+            };
         }
 
         // ---------------------------------------------------------------- 表格
@@ -654,7 +661,9 @@ namespace YunLi.Core
                     bool px = (Json.String(custom, "unit") ?? "mm") == "px";
                     pageTarget = new Size((int)Math.Round(px ? cw : cw * UnitPerMm), (int)Math.Round(px ? ch : ch * UnitPerMm));
                 }
-                string path = UniquePath(folder, FormatFileName(template, DefName(items[0]), "", 1, 1, items.Length, new Size(0, 0), "pdf"), "pdf");
+                string path = UniquePath(folder, FormatFileName(template, DefName(items[0]),
+                    Json.String(items[0] as Dictionary<string, object>, "displayText") ?? "",
+                    1, 1, items.Length, OutputSize(items[0] as Dictionary<string, object>, custom), "pdf"), "pdf");
                 WritePdfMulti(path, items, style, pageTarget, custom);
                 files.Add(new Dictionary<string, object> { { "path", path }, { "count", items.Length }, { "pages", items.Length } });
                 return new Dictionary<string, object> { { "count", 1 }, { "files", files.ToArray() }, { "format", format }, { "mode", mode } };
@@ -828,9 +837,22 @@ namespace YunLi.Core
         {
             if (o == null) return new object[0];
             object v;
-            if (!o.TryGetValue(key, out v) || v == null) return new object[0];
-            object[] arr = v as object[];
-            return arr ?? new object[0];
+            if (!o.TryGetValue(key, out v)) return new object[0];
+            return ToArray(v);
+        }
+
+        // JavaScriptSerializer 走 Json.Object(json) 时把 JSON 数组反序列化成 ArrayList,
+        // 只有 DeserializeObject 才给 object[]。这里统一按 IEnumerable 解包, 两种容器都能用。
+        private static object[] ToArray(object value)
+        {
+            if (value == null || value is string) return new object[0];
+            object[] direct = value as object[];
+            if (direct != null) return direct;
+            System.Collections.IEnumerable seq = value as System.Collections.IEnumerable;
+            if (seq == null) return new object[0];
+            List<object> list = new List<object>();
+            foreach (object item in seq) list.Add(item);
+            return list.ToArray();
         }
 
         private static string StyleColor(Dictionary<string, object> style, bool background)
@@ -907,25 +929,25 @@ namespace YunLi.Core
             object[] bars = ArrayOf(item, "bars");
             for (int i = 0; i < bars.Length; i++)
             {
-                object[] r = bars[i] as object[];
-                if (r == null || r.Length < 4) continue;
+                object[] r = ToArray(bars[i]);
+                if (r.Length < 4) continue;
                 sb.Append("<rect x=\"").Append(F(Convert.ToDouble(r[0], Inv) + ox)).Append("\" y=\"").Append(F(Convert.ToDouble(r[1], Inv) + oy))
                   .Append("\" width=\"").Append(F(Convert.ToDouble(r[2], Inv))).Append("\" height=\"").Append(F(Convert.ToDouble(r[3], Inv))).Append("\"/>\n");
             }
             object[] shapes = ArrayOf(item, "shapes");
             for (int i = 0; i < shapes.Length; i++)
             {
-                object[] subs = shapes[i] as object[];
-                if (subs == null || subs.Length == 0) continue;
+                object[] subs = ToArray(shapes[i]);
+                if (subs.Length == 0) continue;
                 StringBuilder d = new StringBuilder();
                 for (int j = 0; j < subs.Length; j++)
                 {
-                    object[] pts = subs[j] as object[];
-                    if (pts == null || pts.Length == 0) continue;
+                    object[] pts = ToArray(subs[j]);
+                    if (pts.Length == 0) continue;
                     for (int k = 0; k < pts.Length; k++)
                     {
-                        object[] p = pts[k] as object[];
-                        if (p == null || p.Length < 2) continue;
+                        object[] p = ToArray(pts[k]);
+                        if (p.Length < 2) continue;
                         d.Append(k == 0 ? "M" : "L").Append(F(Convert.ToDouble(p[0], Inv) + ox)).Append(' ').Append(F(Convert.ToDouble(p[1], Inv) + oy));
                     }
                     d.Append('Z');
@@ -1051,8 +1073,8 @@ namespace YunLi.Core
             object[] bars = ArrayOf(item, "bars");
             for (int i = 0; i < bars.Length; i++)
             {
-                object[] r = bars[i] as object[];
-                if (r == null || r.Length < 4) continue;
+                object[] r = ToArray(bars[i]);
+                if (r.Length < 4) continue;
                 g.FillRectangle(brush,
                     (float)(Convert.ToDouble(r[0], Inv) + ox), (float)(Convert.ToDouble(r[1], Inv) + oy),
                     (float)Convert.ToDouble(r[2], Inv), (float)Convert.ToDouble(r[3], Inv));
@@ -1060,19 +1082,28 @@ namespace YunLi.Core
             object[] shapes = ArrayOf(item, "shapes");
             for (int i = 0; i < shapes.Length; i++)
             {
-                object[] subs = shapes[i] as object[];
-                if (subs == null || subs.Length == 0) continue;
+                object[] subs = ToArray(shapes[i]);
+                if (subs.Length == 0) continue;
                 using (GraphicsPath path = new GraphicsPath(FillMode.Alternate))
                 {
                     for (int j = 0; j < subs.Length; j++)
                     {
-                        object[] pts = subs[j] as object[];
-                        if (pts == null || pts.Length < 3) continue;
+                        object[] pts = ToArray(subs[j]);
+                        if (pts.Length < 3) continue;
                         PointF[] points = new PointF[pts.Length];
+                        int valid = 0;
                         for (int k = 0; k < pts.Length; k++)
                         {
-                            object[] p = pts[k] as object[];
-                            points[k] = new PointF((float)(Convert.ToDouble(p[0], Inv) + ox), (float)(Convert.ToDouble(p[1], Inv) + oy));
+                            object[] p = ToArray(pts[k]);
+                            if (p.Length < 2) continue;
+                            points[valid++] = new PointF((float)(Convert.ToDouble(p[0], Inv) + ox), (float)(Convert.ToDouble(p[1], Inv) + oy));
+                        }
+                        if (valid < 3) continue;
+                        if (valid != points.Length)
+                        {
+                            PointF[] trimmed = new PointF[valid];
+                            Array.Copy(points, trimmed, valid);
+                            points = trimmed;
                         }
                         path.AddPolygon(points);
                     }
@@ -1087,9 +1118,7 @@ namespace YunLi.Core
                 string content = Json.String(t, "text") ?? "";
                 if (content.Length == 0) continue;
                 double size = Math.Max(4, Num(t, "size", 12));
-                FontStyle fs = FontStyle.Regular;
-                if (Bool(t, "bold")) fs |= FontStyle.Bold;
-                if (Bool(t, "italic")) fs |= FontStyle.Italic;
+                FontStyle fs = ResolveFontStyle(family, Bool(t, "bold"), Bool(t, "italic"));
                 using (Font font = new Font(family, (float)size, fs, GraphicsUnit.Pixel))
                 {
                     string anchor = Json.String(t, "anchor") ?? "middle";
@@ -1117,6 +1146,35 @@ namespace YunLi.Core
                     saved.Dispose();
                 }
             }
+        }
+
+        // 字体不一定带粗体/斜体字形, 不可用时逐级回退, 避免 Font 构造抛异常导致文字整体丢失。
+        private static FontStyle ResolveFontStyle(FontFamily family, bool bold, bool italic)
+        {
+            FontStyle wanted = FontStyle.Regular;
+            if (bold) wanted |= FontStyle.Bold;
+            if (italic) wanted |= FontStyle.Italic;
+            try
+            {
+                if (family.IsStyleAvailable(wanted)) return wanted;
+                if (bold && italic && family.IsStyleAvailable(FontStyle.Bold)) return FontStyle.Bold;
+                if (bold && italic && family.IsStyleAvailable(FontStyle.Italic)) return FontStyle.Italic;
+                if (bold && family.IsStyleAvailable(FontStyle.Bold)) return FontStyle.Bold;
+                if (italic && family.IsStyleAvailable(FontStyle.Italic)) return FontStyle.Italic;
+                if (family.IsStyleAvailable(FontStyle.Regular)) return FontStyle.Regular;
+                FontStyle[] fallbacks = new FontStyle[] {
+                    FontStyle.Bold, FontStyle.Italic, FontStyle.Bold | FontStyle.Italic
+                };
+                for (int i = 0; i < fallbacks.Length; i++)
+                {
+                    if (family.IsStyleAvailable(fallbacks[i])) return fallbacks[i];
+                }
+            }
+            catch (Exception)
+            {
+                // 枚举失败时退回常规字重, 由 GDI+ 自行选择最接近的字形。
+            }
+            return FontStyle.Regular;
         }
 
         private static Color ParseHex(string hex, Color fallback)
@@ -1214,7 +1272,7 @@ namespace YunLi.Core
                     SizeF ps = i < pageSizes.Count ? pageSizes[i] : new SizeF(1, 1);
                     objects.Add(pageObj.ToString(Inv) + " 0 obj\n<< /Type /Page /Parent 2 0 R /MediaBox [0 0 " + F(ps.Width) + " " + F(ps.Height) + "] /Resources << /ProcSet [/PDF] >> /Contents " + contentObj.ToString(Inv) + " 0 R >>\nendobj\n");
                     string content = contents[i];
-                    objects.Add(contentObj.ToString(Inv) + " 0 obj\n<< /Length " + Encoding.ASCII.GetByteCount(content).ToString(Inv) + " >>\nstream\n" + content + "\nendstream\nendobj\n");
+                    objects.Add(contentObj.ToString(Inv) + " 0 obj\n<< /Length " + Encoding.UTF8.GetByteCount(content).ToString(Inv) + " >>\nstream\n" + content + "\nendstream\nendobj\n");
                 }
                 for (int i = 0; i < objects.Count; i++)
                 {
@@ -1272,8 +1330,8 @@ namespace YunLi.Core
                 object[] bars = ArrayOf(item, "bars");
                 for (int j = 0; j < bars.Length; j++)
                 {
-                    object[] r = bars[j] as object[];
-                    if (r == null || r.Length < 4) continue;
+                    object[] r = ToArray(bars[j]);
+                    if (r.Length < 4) continue;
                     double x = (Convert.ToDouble(r[0], Inv) + ox) * PtPerUnit * scaleX + dx;
                     double y = pageH - ((Convert.ToDouble(r[1], Inv) + oy) * PtPerUnit * scaleY + dy);
                     double w = Convert.ToDouble(r[2], Inv) * PtPerUnit * scaleX;
@@ -1283,17 +1341,17 @@ namespace YunLi.Core
                 object[] shapes = ArrayOf(item, "shapes");
                 for (int j = 0; j < shapes.Length; j++)
                 {
-                    object[] subs = shapes[j] as object[];
-                    if (subs == null || subs.Length == 0) continue;
+                    object[] subs = ToArray(shapes[j]);
+                    if (subs.Length == 0) continue;
                     bool any = false;
                     for (int k = 0; k < subs.Length; k++)
                     {
-                        object[] pts = subs[k] as object[];
-                        if (pts == null || pts.Length < 3) continue;
+                        object[] pts = ToArray(subs[k]);
+                        if (pts.Length < 3) continue;
                         for (int m = 0; m < pts.Length; m++)
                         {
-                            object[] pt = pts[m] as object[];
-                            if (pt == null || pt.Length < 2) continue;
+                            object[] pt = ToArray(pts[m]);
+                            if (pt.Length < 2) continue;
                             double px = (Convert.ToDouble(pt[0], Inv) + ox) * PtPerUnit * scaleX + dx;
                             double py = pageH - ((Convert.ToDouble(pt[1], Inv) + oy) * PtPerUnit * scaleY + dy);
                             sb.Append(F(px)).Append(' ').Append(F(py)).Append(m == 0 ? " m\n" : " l\n");
@@ -1326,9 +1384,7 @@ namespace YunLi.Core
         {
             if (string.IsNullOrEmpty(text)) return;
             float unit = (float)Math.Max(0.5, sizePx);
-            FontStyle fs = FontStyle.Regular;
-            if (bold) fs |= FontStyle.Bold;
-            if (italic) fs |= FontStyle.Italic;
+            FontStyle fs = ResolveFontStyle(family, bold, italic);
             try
             {
                 using (GraphicsPath path = new GraphicsPath())
@@ -1379,7 +1435,8 @@ namespace YunLi.Core
                         }
                         else i++;
                     }
-                    sb.Append("f\n");
+                    // 与 GDI+ GraphicsPath 的 FillMode.Alternate 一致, 用偶偶填充保留字形内洞。
+                    sb.Append("f*\n");
                 }
             }
             catch (Exception)
