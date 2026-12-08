@@ -1,14 +1,14 @@
 {
-    "version":  "0.4.9",
-    "tag":  "yunli-v0.4.9",
+    "version":  "0.5.0",
+    "tag":  "yunli-v0.5.0",
     "asset":  "YunLiTools.aip",
-    "sha256":  "57f17bffa0c31f7ae48e1c81e0cddff0a86ebcf181083cc09126ab9886bdec40",
+    "sha256":  "921814ae157d235d57132f72d4e7c26d76d94e270546598b5cb09b6fe93dd0bf",
     "shellVersion":  2,
     "hot":  {
-                "asset":  "YunLiHot-0.4.9.zip",
-                "sha256":  "13d71c102d47e026b96f0fa7b5e1a1212771fa436965c86484f74f75a5effa01",
+                "asset":  "YunLiHot-0.5.0.zip",
+                "sha256":  "019fa670c3828379517c80f1e8f43d0a2bddf00b02998d64640aa76cf97d5872",
                 "minShell":  2
             },
-    "notes":  "修复印刷标记在取消对象选区或从内侧切回外侧后，自适应画板、印刷角线、冷烫标记与白墨图层未恢复默认或已选勾选状态的问题，同时保留手动取消设置。",
-    "published":  "2026-12-07"
+    "notes":  "新增离线一维条码生成模块，内置 10 组 60 种常用码制实时矢量预览，支持批量手动/规则/表格导入/图片识码、6 方位附加文字、自定义下拉控件、写入当前 AI 文档（K100/专色/自定义色/转曲/网格排版）及批量导出 AI/PSD/PDF/SVG/PNG/JPG/XLSX。",
+    "published":  "2026-12-08"
 }

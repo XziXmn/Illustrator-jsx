@@ -78,6 +78,21 @@
 - 默认直接移动原对象，按横向顺序放置。支持复制、横纵向与蛇形顺序，以及一对一、循环铺满、连续均分、末尾补齐和规则网格整行复排。数量和横竖方向可自动推荐填充与角度，后续识别保留手动设置。重复取用同一对象时，移动模式保留一份原对象，其余格位补副本。
 - 保持原尺寸，剪切蒙版按蒙版路径居中。执行后直接在画板检查结果，通过 `Ctrl+Z` 撤回。保持跨图层对象的原图层，同图层结果排在对应刀线下方。
 
+### 条码生成
+
+- 面向包装与标签印刷的一维码工具，共 10 组 60 种码制（CODE128 全家、EAN/UPC、出版物、CODE39/93、2 of 5、GS1 DataBar、MSI、邮政、Codabar/Telepen/Pharmacode 等）。不提供二维码、`raw`、`daft`、`symbol`。
+- 编码在面板端由离线 `panel/js/vendor/bwip-js-min.js` 完成，不联网、不经过 Illustrator。预览与三个写盘通道共用同一份矢量数据（矩形 + even-odd 多边形组 + 文字），保证界面所见即导出所得。
+- `CODE128A/B/C` 必须走 bwip-js 原生 `raw` 模式（`^103`/`^104`/`^105` + 每个码值前缀 `^` + 3 位十进制码值）强制起始子集；bwip-js 没有 `charset` 选项，`parsefnc` 也不认子集切换。
+- 顶部使用 28px 页签切换「数据」「样式」「附加文字」「输出」，各页保留自己的参数；数据页支持手动多行、分隔符拆分、规则生成（前缀/后缀/起止序号/补零）、表格导入与图片识码。
+- 参数沿用共享控件规范：输入框与选择器 24px 高、8px 圆角；条形宽度、高度、边距、字号等数值框使用 48–52px 窄宽，不填满整行；单位在页脚统一显示。
+- 附加文字支持 6 个方位（顶部/左上/右上/底部/左下/右下）与 4 种取值模式（单条文本、自增序号、批量多行、表格列）。样式模板存 `localStorage` 键 `yunli-barcode-templates-v1`。
+- 输出分三类：**写入当前文档**（纯矢量条纹 + 可编辑文字、可选转曲、CMYK 单黑 `K=100`／文档专色／自定义 RGB、按行列网格排版、`Ctrl+Z` 可撤回）；**导出 `.ai`/`.psd`**（由宿主 JSX 新建临时 CMYK 文档绘制后保存，必定恢复原活动文档）；**批量导出 `.pdf`/`.svg`/`.png`/`.jpg`/`.xlsx`**（支持排版导出、一页一码多页 PDF、一码一文件、表格导出）。
+- 自定义尺寸必须让 `fit`（等比适应）/`stretch`（拉伸填满）/`crop`（居中裁剪）在 SVG、位图、PDF 与 AI/PSD 四条通道表现一致；画布尺寸按 `mm` 或 `px` 换算，默认 300 DPI。
+- 文字锚点必须在**未旋转坐标系**里算好偏移，旋转只改变绘制方向。先旋转再按旋转后的 `bounds` 做 `anchor` 偏移，会把竖排读数推出画布（位图）或被页边裁掉（PDF）。
+- `OcrEngine.Recognize` 的 `lines` 是 `List<object>`，读取方必须按 `IEnumerable` 遍历，不能 `as object[]`；带 alpha 的图片送识码前需垫白底，否则透明像素按黑底处理。
+- 大数据不塞 JS 字面量：核心把任务写入 `%TEMP%\yunli-bc-<guid>.json`，只向 `Bridge().ExecuteTool` 传 `jobFile` 路径，`host/barcode.jsx` 用 `File`（`encoding="UTF-8"`）读取，成功或失败后核心都删除临时文件。
+- `host/barcode.jsx` 必须保持 ExtendScript/ES3 兼容；`GroupItem` 没有 `stroked`/`filled`，`CompoundPathItem` 也没有，这两个属性只能设在其子 `PathItem` 上；`TextFrame.matrix` 只读，旋转必须用 `rotate(...)` 再 `translate(...)`。
+
 ## 组件复用与实现边界
 
 - `panel/style.css` 是主题、页面框架、按钮、表单、状态和目录样式的唯一来源。相同组件在各页保持相同尺寸和状态表现。
@@ -87,6 +102,8 @@
 - 字体功能必须作为主文档 `#fonts` 视图运行，不使用独立页面或 iframe。OCR 资源首次进入时惰性加载，切走后保留校对状态；旧 `font/index.html` 仅作兼容跳转。
 - 字体 DOM 框架在构建时生成，不在 OCR 脚本加载后搬动整页。字体、标记、导出复用同一个消息处理器，不能互相覆盖全局桥函数。
 - 使用现有纯 HTML/CSS/JS 与 WebView2 能力；不要为了布局自动引入 UI 框架、图标包或构建依赖。
+- `panel/js/barcode.js` 是条码页唯一实现，`panel/js/vendor/bwip-js-min.js` 只做编码；不要为条码新建第二套导航或第二份矢量数据。
+- `host/barcode.jsx` 负责 Illustrator 内的绘制与 AI/PSD 保存；`core/src/BarcodeEngine.cs` 负责字体清单、表格读取、图片识码、文件导出与 AI/PSD 任务计算，两者不重复实现对方的职责。
 - 宿主 JSX 保持 ExtendScript 兼容。预览只能写核心生成的临时路径，成功或失败后都恢复原活动画板，并清理自身临时文件。
 
 ## 验证与交付

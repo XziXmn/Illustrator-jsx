@@ -41,7 +41,7 @@ namespace YunLi.Core
 {
     internal static class Program
     {
-        public const string Version = "0.4.9";
+        public const string Version = "0.5.0";
 
         internal static string AipPath;
         internal static string HostPath;
@@ -654,6 +654,51 @@ namespace YunLi.Core
                 trimmed.IndexOf("\"method\"", StringComparison.Ordinal) >= 0;
         }
 
+        // 条码任务体积大(几十条矢量/上千个矩形), 走 UTF-8 临时文件, 只把路径交给宿主脚本读取。
+        // direct=true: barcodeRunAi, 前端已给完整 items;
+        // direct=false: barcodeExportAiPsd, 先由核心算好 path/width/height/cells。
+        private void DeliverBarcodeJob(string id, string action, Dictionary<string, object> payload, bool direct)
+        {
+            string jobFile = Path.Combine(Path.GetTempPath(), "yunli-bc-" + Guid.NewGuid().ToString("N") + ".json");
+            try
+            {
+                Dictionary<string, object> job = new Dictionary<string, object>(payload);
+                if (!direct)
+                {
+                    Dictionary<string, object> prepared = BarcodeEngine.PrepareAiPsdJobs(payload) as Dictionary<string, object>;
+                    if (prepared == null) throw new Exception("条码导出任务生成失败。");
+                    job["jobs"] = prepared["jobs"];
+                    job["format"] = prepared["format"];
+                }
+                File.WriteAllText(jobFile, Json.Encode(job), new UTF8Encoding(false));
+                Dictionary<string, object> args = new Dictionary<string, object>();
+                args["jobFile"] = jobFile;
+                string tempFile = jobFile;
+                Bridge().ExecuteTool(action, args).ContinueWith(delegate(Task<object> task)
+                {
+                    try { if (File.Exists(tempFile)) File.Delete(tempFile); }
+                    catch (Exception) { }
+                    if (task.IsFaulted)
+                    {
+                        string err = task.Exception.GetBaseException().Message;
+                        Program.Log("barcode-job-error " + action + " " + err);
+                        Deliver(new Dictionary<string, object> { { "id", id }, { "ok", false }, { "error", err } });
+                    }
+                    else
+                    {
+                        Program.Log("barcode-job-ok " + action);
+                        Deliver(new Dictionary<string, object> { { "id", id }, { "ok", true }, { "data", task.Result } });
+                    }
+                });
+            }
+            catch (Exception)
+            {
+                try { if (File.Exists(jobFile)) File.Delete(jobFile); }
+                catch (Exception) { }
+                throw;
+            }
+        }
+
         private void Deliver(object body)
         {
             string encoded = Convert.ToBase64String(Encoding.UTF8.GetBytes(Json.Encode(body)));
@@ -884,6 +929,114 @@ namespace YunLi.Core
                             { "id", id }, { "ok", true },
                             { "data", new Dictionary<string, object> { { "path", picked } } }
                         });
+                        return;
+                    }
+                    if (toolAction == "barcodeFonts")
+                    {
+                        Deliver(new Dictionary<string, object> { { "id", id }, { "ok", true }, { "data", BarcodeEngine.ListFonts() } });
+                        return;
+                    }
+                    if (toolAction == "barcodePickTable")
+                    {
+                        string picked = "";
+                        Action chooseTable = delegate
+                        {
+                            using (OpenFileDialog dlg = new OpenFileDialog())
+                            {
+                                dlg.Title = "选择条码数据表格";
+                                dlg.Filter = "Excel 与 CSV|*.xlsx;*.xlsm;*.csv|Excel 工作簿|*.xlsx;*.xlsm|CSV 文本|*.csv|所有文件|*.*";
+                                dlg.Multiselect = false;
+                                if (dlg.ShowDialog(this) == DialogResult.OK) picked = dlg.FileName;
+                            }
+                        };
+                        if (InvokeRequired) Invoke(chooseTable);
+                        else chooseTable();
+                        Deliver(new Dictionary<string, object> {
+                            { "id", id }, { "ok", true },
+                            { "data", new Dictionary<string, object> { { "path", picked } } }
+                        });
+                        return;
+                    }
+                    if (toolAction == "barcodeReadTable")
+                    {
+                        string path = Json.String(toolInner, "path");
+                        try
+                        {
+                            Deliver(new Dictionary<string, object> { { "id", id }, { "ok", true }, { "data", BarcodeEngine.ReadTable(path) } });
+                        }
+                        catch (Exception exTable)
+                        {
+                            Deliver(new Dictionary<string, object> { { "id", id }, { "ok", false }, { "error", exTable.Message } });
+                        }
+                        return;
+                    }
+                    if (toolAction == "barcodePickImage")
+                    {
+                        string picked = "";
+                        Action chooseImage = delegate
+                        {
+                            using (OpenFileDialog dlg = new OpenFileDialog())
+                            {
+                                dlg.Title = "选择包含条码的图片";
+                                dlg.Filter = "图片|*.png;*.jpg;*.jpeg;*.bmp;*.tif;*.tiff;*.webp|所有文件|*.*";
+                                dlg.Multiselect = false;
+                                if (dlg.ShowDialog(this) == DialogResult.OK) picked = dlg.FileName;
+                            }
+                        };
+                        if (InvokeRequired) Invoke(chooseImage);
+                        else chooseImage();
+                        Deliver(new Dictionary<string, object> {
+                            { "id", id }, { "ok", true },
+                            { "data", new Dictionary<string, object> { { "path", picked } } }
+                        });
+                        return;
+                    }
+                    if (toolAction == "barcodeOcrImage")
+                    {
+                        string path = Json.String(toolInner, "path");
+                        string assetsDir = assets;
+                        Task.Run(delegate { return (object)BarcodeEngine.OcrImage(path, assetsDir); })
+                            .ContinueWith(delegate(Task<object> task)
+                            {
+                                if (task.IsFaulted)
+                                {
+                                    string err = task.Exception.GetBaseException().Message;
+                                    Program.Log("barcode-ocr-error " + err);
+                                    Deliver(new Dictionary<string, object> { { "id", id }, { "ok", false }, { "error", err } });
+                                }
+                                else Deliver(new Dictionary<string, object> { { "id", id }, { "ok", true }, { "data", task.Result } });
+                            });
+                        return;
+                    }
+                    if (toolAction == "barcodeRunAi")
+                    {
+                        bool isAi = true;
+                        DeliverBarcodeJob(id, "barcodeRunAi", toolInner, isAi);
+                        return;
+                    }
+                    if (toolAction == "barcodeExportFiles")
+                    {
+                        string fmt = (Json.String(toolInner, "format") ?? "pdf").ToLowerInvariant();
+                        if (fmt == "ai" || fmt == "psd")
+                        {
+                            DeliverBarcodeJob(id, "barcodeExportAiPsd", toolInner, false);
+                            return;
+                        }
+                        Task.Run(delegate { return (object)BarcodeEngine.ExportFiles(toolInner); })
+                            .ContinueWith(delegate(Task<object> task)
+                            {
+                                if (task.IsFaulted)
+                                {
+                                    string err = task.Exception.GetBaseException().Message;
+                                    Program.Log("barcode-export-error " + err);
+                                    Deliver(new Dictionary<string, object> { { "id", id }, { "ok", false }, { "error", err } });
+                                }
+                                else
+                                {
+                                    Program.Log("barcode-export-ok " + fmt);
+                                    Deliver(new Dictionary<string, object> { { "id", id }, { "ok", true }, { "data", task.Result } });
+                                }
+                            });
                         return;
                     }
                     bool needNativeOnly = toolAction == "splitInspect" || toolAction == "splitRun"

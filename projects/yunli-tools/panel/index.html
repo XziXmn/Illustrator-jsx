@@ -5,7 +5,7 @@
 <meta name="viewport" content="width=device-width,initial-scale=1">
 <meta http-equiv="Content-Security-Policy" content="default-src 'self'; img-src 'self' data:; style-src 'self'; script-src 'self' 'wasm-unsafe-eval'; worker-src 'self' blob:; connect-src 'self'; object-src 'none'">
 <title>YunLi 工具箱</title>
-<link rel="stylesheet" href="style.css?v=51">
+<link rel="stylesheet" href="style.css?v=53">
 <link rel="stylesheet" href="font/style.css?v=51">
 <script src="js/theme-boot.js"></script>
 </head>
@@ -387,6 +387,361 @@
   </div>
   <div class="page-foot"><div class="page-actions"><p id="im-foot-hint" class="hint">居中对齐，可 Ctrl+Z 撤回</p><button id="im-run" class="primary" type="button" disabled>开始拼版</button></div></div>
 </main>
+<main id="view-barcode" class="page tool-page" aria-labelledby="barcode-title" data-layout="barcode" hidden>
+  <div class="page-scroll">
+    <header class="page-heading"><h1 id="barcode-title">条码生成</h1></header>
+    <div class="sheet bc-sheet">
+      <section class="zone bc-preview-zone" aria-label="条码实时预览">
+        <div class="bc-preview-bar">
+          <div class="bc-pager">
+            <button id="bc-prev" class="icon-button bc-nav-btn" type="button" aria-label="上一条"></button>
+            <span id="bc-index" class="bc-index">1 / 1</span>
+            <button id="bc-next" class="icon-button bc-nav-btn" type="button" aria-label="下一条"></button>
+            <span id="bc-valid-badge" class="bc-badge">CODE128</span>
+          </div>
+          <div class="bc-preview-tools">
+            <button id="bc-orient" class="secondary bc-mini-btn" type="button" title="切换横排 / 竖排">横排</button>
+            <select id="bc-ruler" aria-label="标尺单位">
+              <option value="mm" selected>MM</option>
+              <option value="cm">CM</option>
+              <option value="pt">PT</option>
+              <option value="px">PX</option>
+              <option value="none">隐藏</option>
+            </select>
+          </div>
+        </div>
+        <div id="bc-stage" class="bc-stage">
+          <div id="bc-svg-wrap" class="bc-svg-wrap"></div>
+          <div id="bc-dim-label" class="bc-dim-label">50.0 × 32.0 mm</div>
+        </div>
+        <div class="bc-status-row">
+          <p id="bc-status" class="status" role="status" aria-live="polite">离线矢量编码就绪，共 1 条有效数据。</p>
+          <button id="bc-fill-sample" class="link" type="button" hidden>填入示例</button>
+        </div>
+      </section>
+
+      <div class="bc-main-area">
+        <div class="modes bc-modes" role="tablist" aria-label="条码设置分类">
+          <button id="bc-tab-data" class="secondary" type="button" role="tab" aria-selected="true" aria-controls="bc-panel-data">数据</button>
+          <button id="bc-tab-style" class="secondary" type="button" role="tab" aria-selected="false" aria-controls="bc-panel-style" tabindex="-1">样式</button>
+          <button id="bc-tab-extra" class="secondary" type="button" role="tab" aria-selected="false" aria-controls="bc-panel-extra" tabindex="-1">附加文字</button>
+          <button id="bc-tab-export" class="secondary" type="button" role="tab" aria-selected="false" aria-controls="bc-panel-export" tabindex="-1">导出</button>
+        </div>
+
+        <div id="bc-panel-data" class="bc-tabpanel" role="tabpanel" aria-labelledby="bc-tab-data">
+          <section class="zone bc-zone">
+            <h2>码制选择</h2>
+            <div class="bc-sym-row">
+              <input id="bc-sym-search" type="search" aria-label="搜索码制" placeholder="筛选 60 种码制，如 EAN / GS1 / ITF14">
+              <select id="bc-symbology" aria-label="条码类型"></select>
+            </div>
+            <div class="bc-input-head">
+              <span>输入方式</span>
+              <div id="bc-input-mode" class="segmented bc-seg4" role="radiogroup" aria-label="输入方式">
+                <button type="button" class="seg-btn" role="radio" data-value="manual" aria-checked="true">手动</button>
+                <button type="button" class="seg-btn" role="radio" data-value="rule" aria-checked="false" tabindex="-1">规则</button>
+                <button type="button" class="seg-btn" role="radio" data-value="table" aria-checked="false" tabindex="-1">表格</button>
+                <button type="button" class="seg-btn" role="radio" data-value="ai" aria-checked="false" tabindex="-1">AI识码</button>
+              </div>
+            </div>
+
+            <div id="bc-in-manual" class="bc-in-box">
+              <textarea id="bc-content" rows="4" aria-label="条码内容" placeholder="每行一条数据，支持批量生成">12345678
+1TMX00000001
+1TMX00000002</textarea>
+              <div class="export-param-row">
+                <span class="param-label">分隔符</span>
+                <div class="bc-sep-group">
+                  <select id="bc-sep" aria-label="分隔符">
+                    <option value="newline" selected>回车换行</option>
+                    <option value="space">空格</option>
+                    <option value="custom">自定义</option>
+                  </select>
+                  <input id="bc-sep-custom" aria-label="自定义分隔符" placeholder="如 ," hidden>
+                </div>
+              </div>
+            </div>
+
+            <div id="bc-in-rule" class="bc-in-box" hidden>
+              <div class="bc-rule-grid">
+                <label class="field">前缀<input id="bc-rule-prefix" value="1TMX000000" aria-label="规则前缀"></label>
+                <label class="field">后缀<input id="bc-rule-suffix" value="" placeholder="可选" aria-label="规则后缀"></label>
+              </div>
+              <div class="export-param-row">
+                <span class="param-label">起止序号</span>
+                <div class="bm-size-inputs">
+                  <input id="bc-rule-start" value="1" inputmode="numeric" aria-label="起始序号">
+                  <span class="bm-size-sep">~</span>
+                  <input id="bc-rule-end" value="10" inputmode="numeric" aria-label="结束序号">
+                </div>
+              </div>
+              <div class="bc-inline-between">
+                <label class="check"><input id="bc-rule-pad" type="checkbox" checked>自动补零</label>
+                <button id="bc-rule-apply" class="secondary" type="button">生成到列表</button>
+              </div>
+              <p id="bc-rule-preview" class="hint bc-compact-hint">预览：1TMX00000001 ~ 1TMX00000010（共 10 条）</p>
+            </div>
+
+            <div id="bc-in-table" class="bc-in-box" hidden>
+              <div class="export-destination">
+                <input id="bc-table-file" aria-label="表格文件" placeholder="选择 .xlsx / .csv 文件" readonly>
+                <button id="bc-table-pick" class="secondary" type="button">选择文件</button>
+              </div>
+              <div class="export-param-row">
+                <span class="param-label">工作表</span>
+                <select id="bc-table-sheet" aria-label="工作表"><option value="0">Sheet1（示例）</option></select>
+              </div>
+              <div class="export-param-row">
+                <span class="param-label">目标列 / 起始行</span>
+                <div class="bc-sep-group">
+                  <select id="bc-table-col" aria-label="目标列"><option value="0">A 列（条码）</option><option value="1">B 列（品名）</option></select>
+                  <input id="bc-table-row" value="2" inputmode="numeric" aria-label="起始行">
+                </div>
+              </div>
+              <div class="bc-inline-between">
+                <span class="hint bc-compact-hint">支持批量导入上千条</span>
+                <button id="bc-table-import" class="secondary" type="button">导入条码列表</button>
+              </div>
+            </div>
+
+            <div id="bc-in-ai" class="bc-in-box" hidden>
+              <div class="bc-ai-actions">
+                <button id="bc-ai-ocr" class="secondary" type="button">图片识码（本地 OCR/Qwen）</button>
+                <button id="bc-ai-tidy" class="secondary" type="button">智能整理文本</button>
+              </div>
+              <p class="hint bc-compact-hint">复用插件本地 OCR / Qwen 引擎识别图片中的一维码数字或清洗杂乱多行文本。</p>
+            </div>
+          </section>
+        </div>
+
+        <div id="bc-panel-style" class="bc-tabpanel" role="tabpanel" aria-labelledby="bc-tab-style" hidden>
+          <section class="zone bc-zone">
+            <h2>条码尺寸与色彩</h2>
+            <div class="export-param-list">
+              <div class="export-param-row">
+                <span class="param-label">条宽（模块）</span>
+                <div class="bc-slider-num">
+                  <input id="bc-width-range" type="range" min="1" max="20" step="0.1" value="2" aria-label="条宽滑块">
+                  <input id="bc-width" value="2" inputmode="decimal" aria-label="条宽数值">
+                </div>
+              </div>
+              <div class="export-param-row">
+                <span class="param-label">条高</span>
+                <div class="bc-slider-num">
+                  <input id="bc-height-range" type="range" min="10" max="300" step="1" value="100" aria-label="条高滑块">
+                  <input id="bc-height" value="100" inputmode="numeric" aria-label="条高数值">
+                </div>
+              </div>
+              <div class="export-param-row">
+                <span class="param-label">静区边距</span>
+                <div class="bc-slider-num">
+                  <input id="bc-margin-range" type="range" min="0" max="60" step="1" value="10" aria-label="边距滑块">
+                  <input id="bc-margin" value="10" inputmode="numeric" aria-label="边距数值">
+                </div>
+              </div>
+              <div class="export-param-row">
+                <span class="param-label">印前色彩</span>
+                <div id="bc-color-mode" class="segmented bc-seg3" role="radiogroup" aria-label="印前色彩">
+                  <button type="button" class="seg-btn" role="radio" data-value="k100" aria-checked="true">单黑K100</button>
+                  <button type="button" class="seg-btn" role="radio" data-value="custom" aria-checked="false" tabindex="-1">自定义</button>
+                  <button type="button" class="seg-btn" role="radio" data-value="spot" aria-checked="false" tabindex="-1">专色</button>
+                </div>
+              </div>
+              <div id="bc-color-custom-row" class="export-param-row" hidden>
+                <span class="param-label">条码 / 背景色</span>
+                <div class="bc-color-pair">
+                  <input id="bc-fg" type="color" value="#000000" aria-label="条码颜色">
+                  <input id="bc-bg" type="color" value="#ffffff" aria-label="背景颜色">
+                </div>
+              </div>
+              <div id="bc-color-spot-row" class="export-param-row" hidden>
+                <span class="param-label">文档专色</span>
+                <select id="bc-spot" aria-label="选择文档专色"><option>烫金</option><option>白墨</option><option>PANTONE 1205 C</option></select>
+              </div>
+              <div class="bc-check-row">
+                <label class="check"><input id="bc-bg-trans" type="checkbox">背景透明</label>
+                <label class="check"><input id="bc-show-text" type="checkbox" checked>显示读码文字</label>
+                <label class="check"><input id="bc-outline-text" type="checkbox">AI文字转曲</label>
+              </div>
+            </div>
+          </section>
+
+          <section id="bc-text-zone" class="zone bc-zone">
+            <h2>读码文字样式</h2>
+            <div class="export-param-list">
+              <div class="export-param-row">
+                <span class="param-label">字体</span>
+                <select id="bc-font" class="bc-wide-select" aria-label="读码字体"></select>
+              </div>
+              <div class="export-param-row">
+                <span class="param-label">字号 / 字距 / 边距</span>
+                <div class="bm-size-inputs">
+                  <input id="bc-font-size" value="20" inputmode="numeric" aria-label="字号" title="字号">
+                  <input id="bc-text-gap" value="0" inputmode="numeric" aria-label="字距" title="字距">
+                  <input id="bc-text-margin" value="2" inputmode="numeric" aria-label="文字边距" title="文字边距">
+                </div>
+              </div>
+              <div class="export-param-row">
+                <span class="param-label">位置 / 对齐</span>
+                <div class="bc-pair-seg">
+                  <div id="bc-text-pos" class="segmented bc-seg2" role="radiogroup" aria-label="文字位置">
+                    <button type="button" class="seg-btn" role="radio" data-value="bottom" aria-checked="true">下</button>
+                    <button type="button" class="seg-btn" role="radio" data-value="top" aria-checked="false" tabindex="-1">上</button>
+                  </div>
+                  <div id="bc-text-align" class="segmented bc-seg3-sm" role="radiogroup" aria-label="文字对齐">
+                    <button type="button" class="seg-btn" role="radio" data-value="left" aria-checked="false" tabindex="-1">左</button>
+                    <button type="button" class="seg-btn" role="radio" data-value="center" aria-checked="true">中</button>
+                    <button type="button" class="seg-btn" role="radio" data-value="right" aria-checked="false" tabindex="-1">右</button>
+                  </div>
+                </div>
+              </div>
+              <div class="export-param-row">
+                <span class="param-label">字形</span>
+                <div id="bc-font-style" class="segmented bc-seg4-sm" role="radiogroup" aria-label="字形样式">
+                  <button type="button" class="seg-btn" role="radio" data-value="normal" aria-checked="true">常规</button>
+                  <button type="button" class="seg-btn" role="radio" data-value="bold" aria-checked="false" tabindex="-1">粗体</button>
+                  <button type="button" class="seg-btn" role="radio" data-value="italic" aria-checked="false" tabindex="-1">斜体</button>
+                  <button type="button" class="seg-btn" role="radio" data-value="bolditalic" aria-checked="false" tabindex="-1">粗斜</button>
+                </div>
+              </div>
+            </div>
+          </section>
+
+          <section class="zone bc-zone">
+            <div class="channel-head">
+              <h2>样式模板</h2>
+              <button id="bc-tpl-save" class="link" type="button">保存当前样式</button>
+            </div>
+            <div class="bc-tpl-row">
+              <select id="bc-tpl-list" aria-label="样式模板"></select>
+              <button id="bc-tpl-apply" class="secondary" type="button">套用</button>
+              <button id="bc-tpl-del" class="secondary" type="button">删除</button>
+            </div>
+          </section>
+        </div>
+
+        <div id="bc-panel-extra" class="bc-tabpanel" role="tabpanel" aria-labelledby="bc-tab-extra" hidden>
+          <section class="zone bc-zone">
+            <div class="channel-head">
+              <h2>附加文字</h2>
+              <div class="bc-extra-btns">
+                <button id="bc-add-text" class="secondary" type="button">+ 文字</button>
+                <button id="bc-add-seq" class="secondary" type="button">+ 序号</button>
+              </div>
+            </div>
+            <div id="bc-extra-list" class="bc-extra-list"></div>
+          </section>
+        </div>
+
+        <div id="bc-panel-export" class="bc-tabpanel" role="tabpanel" aria-labelledby="bc-tab-export" hidden>
+          <section class="zone bc-zone">
+            <h2>输出目标</h2>
+            <div class="export-param-list">
+              <div class="export-param-row">
+                <span class="param-label">生成去向</span>
+                <div id="bc-dest" class="segmented bc-seg2-wide" role="radiogroup" aria-label="生成去向">
+                  <button type="button" class="seg-btn" role="radio" data-value="ai" aria-checked="true">生成到 AI</button>
+                  <button type="button" class="seg-btn" role="radio" data-value="file" aria-checked="false" tabindex="-1">导出文件</button>
+                </div>
+              </div>
+
+              <div id="bc-dest-ai" class="bc-dest-box">
+                <div class="export-param-row">
+                  <span class="param-label">落位位置</span>
+                  <select id="bc-ai-target" class="bc-wide-select" aria-label="落位位置">
+                    <option value="artboard">当前画板自动排版</option>
+                    <option value="selection">选中对象区域内</option>
+                  </select>
+                </div>
+                <div class="export-param-row">
+                  <span class="param-label">列数 / 间距</span>
+                  <div class="bm-size-inputs">
+                    <input id="bc-ai-cols" value="4" inputmode="numeric" aria-label="每行列数" title="每行列数">
+                    <input id="bc-ai-gapx" value="6" inputmode="decimal" aria-label="水平间距" title="水平间距 mm">
+                    <input id="bc-ai-gapy" value="6" inputmode="decimal" aria-label="垂直间距" title="垂直间距 mm">
+                  </div>
+                </div>
+              </div>
+
+              <div id="bc-dest-file" class="bc-dest-box" hidden>
+                <div class="export-param-row">
+                  <span class="param-label">导出模式</span>
+                  <select id="bc-exp-mode" class="bc-wide-select" aria-label="导出模式">
+                    <option value="layout">排版导出</option>
+                    <option value="onepage">一页一码（多页 PDF）</option>
+                    <option value="single">独立导出（一码一文件）</option>
+                    <option value="excel">表格导出（Excel 含校验码）</option>
+                  </select>
+                </div>
+                <div class="export-param-row">
+                  <span class="param-label">文件格式</span>
+                  <select id="bc-exp-fmt" class="bc-wide-select" aria-label="文件格式">
+                    <option value="ai">AI（Illustrator 矢量）</option>
+                    <option value="psd">PSD（Photoshop 图层）</option>
+                    <option value="pdf" selected>PDF（矢量打印）</option>
+                    <option value="svg">SVG（矢量源码）</option>
+                    <option value="png">PNG（高清位图）</option>
+                    <option value="jpg">JPG（高清位图）</option>
+                    <option value="xlsx">XLSX（Excel 表格）</option>
+                  </select>
+                </div>
+                <div class="export-param-row">
+                  <span class="param-label">输出尺寸</span>
+                  <select id="bc-exp-size-mode" class="bc-wide-select" aria-label="输出尺寸">
+                    <option value="auto" selected>原尺寸</option>
+                    <option value="custom">自定义尺寸</option>
+                  </select>
+                </div>
+                <div id="bc-exp-custom-size" class="export-param-row" hidden>
+                  <span class="param-label">宽 × 高 / 单位</span>
+                  <div class="bm-size-inputs">
+                    <input id="bc-exp-w" value="50" inputmode="decimal" aria-label="宽度">
+                    <span class="bm-size-sep">×</span>
+                    <input id="bc-exp-h" value="30" inputmode="decimal" aria-label="高度">
+                    <select id="bc-exp-unit" aria-label="尺寸单位"><option value="mm">mm</option><option value="px">px</option></select>
+                  </div>
+                </div>
+                <div id="bc-exp-fit-row" class="export-param-row" hidden>
+                  <span class="param-label">填充方式</span>
+                  <select id="bc-exp-fit" class="bc-wide-select" aria-label="填充方式">
+                    <option value="fit" selected>等比适应</option>
+                    <option value="stretch">拉伸填满</option>
+                    <option value="crop">居中裁剪</option>
+                  </select>
+                </div>
+                <div class="export-destination">
+                  <input id="bc-exp-dir" aria-label="导出目录" placeholder="选择导出文件夹">
+                  <button id="bc-exp-browse" class="secondary" type="button">浏览</button>
+                </div>
+                <div class="export-param-row">
+                  <span class="param-label">文件名模板</span>
+                  <div class="bc-tpl-name-row">
+                    <input id="bc-exp-tpl" class="bc-wide-select" value="{name}-{index:3}" aria-label="文件名模板">
+                    <select id="bc-exp-tpl-preset" aria-label="常用文件名模板">
+                      <option value="{name}-{index:3}">码制-序号</option>
+                      <option value="{data}">数据</option>
+                      <option value="{name}-{data}">码制-数据</option>
+                      <option value="{date}-{index:3}">{日期-序号}</option>
+                      <option value="{data}-{size}">{数据-尺寸}</option>
+                    </select>
+                  </div>
+                </div>
+                <div class="bc-tpl-vars" role="group" aria-label="文件名变量快捷插入">
+                  <button class="secondary" type="button" data-token="{name}">{name}</button>
+                  <button class="secondary" type="button" data-token="{data}">{data}</button>
+                  <button class="secondary" type="button" data-token="{index:3}">{index:3}</button>
+                  <button class="secondary" type="button" data-token="{date}">{date}</button>
+                </div>
+                <p id="bc-exp-name-preview" class="hint bc-compact-hint">预览：CODE128-001.pdf</p>
+              </div>
+            </div>
+          </section>
+        </div>
+      </div>
+    </div>
+  </div>
+  <div class="page-foot"><div class="page-actions"><p id="bc-foot-hint" class="hint">3 条 · CODE128 · 单黑K100</p><button id="bc-run" class="primary" type="button">生成到 AI</button></div></div>
+</main>
 <main id="view-fonts" class="page font-page" hidden><div class="page-scroll"><p class="status">请先构建项目以加载字体工具。</p></div></main>
 <dialog id="artboard-preview" class="artboard-preview" aria-labelledby="preview-title">
   <header class="preview-head"><strong id="preview-title">画板预览</strong><button id="preview-close" type="button" class="icon-button" aria-label="关闭画板预览"></button></header>
@@ -397,12 +752,15 @@
 <script src="js/bridge.js?v=51"></script>
 <script src="js/tool-bridge.js?v=51"></script>
 <script src="js/nav.js?v=51"></script>
+<script src="js/select.js?v=53"></script>
 <script src="js/update.js?v=51"></script>
 <script src="js/font-loader.js?v=51"></script>
 <script src="js/home.js?v=51"></script>
 <script src="js/export-preview.js?v=51"></script>
 <script src="js/tools.js?v=52"></script>
 <script src="js/pdf.js?v=51"></script>
-<script src="js/spot-tools.js?v=51"></script>
+<script src="js/spot-tools.js?v=52"></script>
+<script src="js/vendor/bwip-js-min.js?v=53"></script>
+<script src="js/barcode.js?v=53"></script>
 </body>
 </html>

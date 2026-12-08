@@ -244,6 +244,40 @@
         var p = message.payload.payload || {};
         return reply(message, { matched: 12, spot: p.spot || "烫金", mode: p.mode || "eq", percent: p.percent });
       }
+      // ---------------- 条码生成（本地模拟） ----------------
+      if (action === "barcodeFonts") return reply(message, { fonts: [
+        "MicrosoftYaHei", "SimHei", "SimSun", "Arial", "Helvetica", "TimesNewRomanPSMT", "OCR-B 10 BT"
+      ] });
+      if (action === "barcodePickTable") return reply(message, { path: "C:\\UI-preview\\条码数据.xlsx" });
+      if (action === "barcodeReadTable") return reply(message, { path: (message.payload.payload || {}).path || "C:\\UI-preview\\条码数据.xlsx", sheets: [
+        { name: "商品码", headers: ["编号", "名称", "条码内容"], rows: [
+          ["1", "牛皮纸袋", "6901234567892"],
+          ["2", "白卡盒", "6901234567890"],
+          ["3", "瓦楞箱", "1234567890123"]
+        ] },
+        { name: "内部编码", headers: ["序列号", "条码内容"], rows: [
+          ["A001", "YL20240001"],
+          ["A002", "YL20240002"]
+        ] }
+      ] });
+      if (action === "barcodePickImage") return reply(message, { path: "C:\\UI-preview\\条码照片.png" });
+      if (action === "barcodeOcrImage") return reply(message, { texts: ["6901234567892", "6901234567890"], engine: "模拟识码" });
+      if (action === "barcodeRunAi") {
+        var aiPayload = message.payload.payload || {};
+        var aiItems = aiPayload.items || [];
+        return reply(message, { count: aiItems.length, layer: "图层 1", outlined: 0, warnings: [] });
+      }
+      if (action === "barcodeExportFiles") {
+        var exPayload = message.payload.payload || {};
+        var exItems = exPayload.items || [];
+        var exFormat = String(exPayload.format || "pdf").toLowerCase();
+        var exMode = String(exPayload.mode || "layout");
+        var exFolder = exPayload.folder || "C:\\UI-preview";
+        var fileCount = exMode === "single" && exFormat !== "xlsx" ? exItems.length : 1;
+        return reply(message, { count: fileCount, format: exFormat, mode: exMode, files: [
+          { path: exFolder + "\\条码导出预览." + exFormat, count: exItems.length }
+        ] });
+      }
       throw Error("UI 模拟桥不支持 tool 操作：" + action);
     }
     if (message.method === "host") return reply(message, host(message.payload));

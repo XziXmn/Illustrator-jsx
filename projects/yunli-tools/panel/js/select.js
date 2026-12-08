@@ -1,0 +1,226 @@
+// 统一轻量自定义下拉组件：保留原生 <select> 作为状态源，替换为符合浅/深主题的圆角弹层。
+(function () {
+  "use strict";
+  var activeWrap = null;
+  var menuEl = null;
+  var nativeValueDesc = Object.getOwnPropertyDescriptor(HTMLSelectElement.prototype, "value");
+
+  function ensureMenu() {
+    if (menuEl) return menuEl;
+    menuEl = document.createElement("div");
+    menuEl.className = "yl-select-menu";
+    menuEl.setAttribute("role", "listbox");
+    menuEl.hidden = true;
+    document.body.appendChild(menuEl);
+    return menuEl;
+  }
+
+  function closeMenu(restoreFocus) {
+    if (!activeWrap) return;
+    var prev = activeWrap;
+    prev.classList.remove("is-open");
+    prev._btn.setAttribute("aria-expanded", "false");
+    ensureMenu().hidden = true;
+    activeWrap = null;
+    if (restoreFocus) prev._select.focus();
+  }
+
+  function syncLabel(select) {
+    var wrap = select._ylWrap;
+    if (!wrap) return;
+    var opt = select.options[select.selectedIndex];
+    wrap._label.textContent = opt ? opt.textContent : "";
+    wrap.classList.toggle("is-disabled", !!select.disabled);
+    wrap._btn.setAttribute("aria-disabled", select.disabled ? "true" : "false");
+  }
+
+  function appendOption(container, opt, select) {
+    var item = document.createElement("button");
+    item.type = "button";
+    item.className = "yl-select-opt";
+    item.setAttribute("role", "option");
+    var selected = opt.selected;
+    item.setAttribute("aria-selected", selected ? "true" : "false");
+    if (opt.disabled) item.disabled = true;
+    var text = document.createElement("span");
+    text.className = "yl-select-opt-text";
+    text.textContent = opt.textContent;
+    item.appendChild(text);
+    item.addEventListener("click", function (ev) {
+      ev.stopPropagation();
+      if (opt.disabled) return;
+      var changed = select.value !== opt.value;
+      if (nativeValueDesc && nativeValueDesc.set) nativeValueDesc.set.call(select, opt.value);
+      else select.value = opt.value;
+      syncLabel(select);
+      closeMenu(true);
+      if (changed) select.dispatchEvent(new Event("change", { bubbles: true }));
+    });
+    container.appendChild(item);
+  }
+
+  function positionMenu(wrap) {
+    var menu = ensureMenu();
+    var rect = wrap.getBoundingClientRect();
+    var vw = window.innerWidth;
+    var vh = window.innerHeight;
+    var gap = 4;
+    var minW = Math.max(rect.width, 96);
+    menu.style.minWidth = minW + "px";
+    menu.style.maxWidth = Math.max(minW, vw - 16) + "px";
+    var spaceBelow = vh - rect.bottom - gap - 8;
+    var spaceAbove = rect.top - gap - 8;
+    var placeUp = spaceBelow < 140 && spaceAbove > spaceBelow;
+    var maxH = Math.max(96, Math.min(240, placeUp ? spaceAbove : spaceBelow));
+    menu.style.maxHeight = maxH + "px";
+    menu.hidden = false;
+    var mw = menu.offsetWidth;
+    var mh = menu.offsetHeight;
+    var left = Math.min(Math.max(8, rect.left), Math.max(8, vw - mw - 8));
+    var top = placeUp ? Math.max(8, rect.top - mh - gap) : Math.min(vh - mh - 8, rect.bottom + gap);
+    menu.style.left = left + "px";
+    menu.style.top = top + "px";
+    var cur = menu.querySelector('.yl-select-opt[aria-selected="true"]');
+    if (cur) cur.scrollIntoView({ block: "nearest" });
+  }
+
+  function openMenu(wrap) {
+    var select = wrap._select;
+    if (select.disabled) return;
+    if (activeWrap === wrap) { closeMenu(false); return; }
+    if (activeWrap) closeMenu(false);
+    var menu = ensureMenu();
+    menu.textContent = "";
+    var children = select.children;
+    for (var i = 0; i < children.length; i++) {
+      var node = children[i];
+      if (node.tagName === "OPTGROUP") {
+        var grp = document.createElement("div");
+        grp.className = "yl-select-group";
+        grp.textContent = node.label || "";
+        menu.appendChild(grp);
+        var opts = node.children;
+        for (var j = 0; j < opts.length; j++) {
+          if (opts[j].tagName === "OPTION") appendOption(menu, opts[j], select);
+        }
+      } else if (node.tagName === "OPTION") {
+        appendOption(menu, node, select);
+      }
+    }
+    activeWrap = wrap;
+    wrap.classList.add("is-open");
+    wrap._btn.setAttribute("aria-expanded", "true");
+    positionMenu(wrap);
+  }
+
+  function enhanceSelect(select) {
+    if (!select || select._ylWrap || !select.parentNode) return;
+    if (select.multiple || Number(select.size) > 1) return;
+
+    var wrap = document.createElement("span");
+    wrap.className = "yl-select";
+    if (select.id) wrap.setAttribute("data-for", select.id);
+
+    var btn = document.createElement("span");
+    btn.className = "yl-select-btn";
+    btn.setAttribute("aria-hidden", "true");
+    btn.setAttribute("aria-expanded", "false");
+
+    var label = document.createElement("span");
+    label.className = "yl-select-value";
+    var arrow = document.createElementNS("http://www.w3.org/2000/svg", "svg");
+    arrow.setAttribute("class", "yl-select-arrow");
+    arrow.setAttribute("viewBox", "0 0 12 12");
+    arrow.innerHTML = '<path d="m3 4.5 3 3 3-3" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"/>';
+
+    btn.appendChild(label);
+    btn.appendChild(arrow);
+
+    select.parentNode.insertBefore(wrap, select);
+    wrap.appendChild(select);
+    wrap.appendChild(btn);
+
+    wrap._select = select;
+    wrap._btn = btn;
+    wrap._label = label;
+    select._ylWrap = wrap;
+    select.classList.add("yl-native-select");
+
+    // 拦截用户鼠标和键盘打开原生系统菜单，改用统一弹层
+    select.addEventListener("mousedown", function (ev) {
+      if (ev.button !== 0 || select.disabled) return;
+      ev.preventDefault();
+      select.focus();
+      openMenu(wrap);
+    });
+    select.addEventListener("keydown", function (ev) {
+      if (select.disabled) return;
+      if (ev.key === " " || ev.key === "Enter" || ev.key === "ArrowDown" || ev.key === "ArrowUp") {
+        ev.preventDefault();
+        openMenu(wrap);
+      } else if (ev.key === "Escape" && activeWrap === wrap) {
+        ev.preventDefault();
+        closeMenu(true);
+      }
+    });
+    select.addEventListener("change", function () { syncLabel(select); });
+
+    // 监听动态填充 option、禁用状态切换
+    var selfObs = new MutationObserver(function () { syncLabel(select); });
+    selfObs.observe(select, { childList: true, subtree: true, attributes: true, attributeFilter: ["disabled"] });
+    syncLabel(select);
+  }
+
+  // 同步 JS 直接修改 select.value 时的展示文本
+  if (nativeValueDesc && nativeValueDesc.configurable) {
+    Object.defineProperty(HTMLSelectElement.prototype, "value", {
+      configurable: true,
+      enumerable: nativeValueDesc.enumerable,
+      get: function () { return nativeValueDesc.get.call(this); },
+      set: function (v) {
+        nativeValueDesc.set.call(this, v);
+        if (this._ylWrap) syncLabel(this);
+      }
+    });
+  }
+
+  function scan(root) {
+    if (!root || !root.querySelectorAll) return;
+    if (root.tagName === "SELECT") enhanceSelect(root);
+    var list = root.querySelectorAll("select");
+    for (var i = 0; i < list.length; i++) enhanceSelect(list[i]);
+  }
+
+  document.addEventListener("mousedown", function (ev) {
+    if (!activeWrap) return;
+    if (activeWrap.contains(ev.target)) return;
+    if (menuEl && menuEl.contains(ev.target)) return;
+    closeMenu(false);
+  });
+  document.addEventListener("keydown", function (ev) {
+    if (ev.key === "Escape" && activeWrap) closeMenu(true);
+  });
+  window.addEventListener("resize", function () { if (activeWrap) closeMenu(false); });
+  window.addEventListener("scroll", function (ev) {
+    if (activeWrap && (!menuEl || !menuEl.contains(ev.target))) closeMenu(false);
+  }, true);
+
+  var domObs = new MutationObserver(function (records) {
+    for (var i = 0; i < records.length; i++) {
+      var added = records[i].addedNodes;
+      for (var j = 0; j < added.length; j++) {
+        if (added[j].nodeType === 1) scan(added[j]);
+      }
+    }
+  });
+
+  if (document.readyState === "loading") {
+    document.addEventListener("DOMContentLoaded", function () {
+      scan(document.body);
+      domObs.observe(document.body, { childList: true, subtree: true });
+    });
+  } else {
+    scan(document.body);
+    domObs.observe(document.body, { childList: true, subtree: true });
+  }
+})();

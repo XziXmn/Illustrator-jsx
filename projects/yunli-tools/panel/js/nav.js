@@ -47,7 +47,7 @@
       { id:"split", title:"图片分切", desc:"按矩形刀线无损分割嵌入位图", view:"split" },
       { id:"batchmask", title:"批量蒙版", desc:"按刀线、画板或对象建立剪切蒙版，支持矩形、正圆、椭圆、边距与刀线居中对齐", view:"batchmask" },
       { id:"spotselect", title:"专色选择", desc:"按专色百分比选择等于、大于或小于的对象", view:"spotselect" },
-      { id:"barcode", title:"条码生成", desc:"创建印刷条码", disabled:true }
+      { id:"barcode", title:"条码生成", desc:"60种条形码批量生成、附加文字，支持直接落位 AI 画板与导出 PSD/AI/PDF/SVG/PNG/JPG/XLSX", view:"barcode" }
     ] }
   ] };
   var home = { id:"home", title:"工作台", desc:"浏览所有工具" };

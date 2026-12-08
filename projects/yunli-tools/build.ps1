@@ -170,6 +170,9 @@ function Copy-YunLiFontAssets([string]$webDir, [string]$assetsDir) {
     Copy-Item (Join-Path $root "..\云漫标记集\云漫标记集.jsx") (Join-Path $hostDir "marks.jsx") -Force
     Copy-Item (Join-Path $root "..\快速导出工艺tif\快速导出工艺tiff.jsx") (Join-Path $hostDir "export.jsx") -Force
     Copy-Item (Join-Path $root "host\dispatch.jsx") (Join-Path $hostDir "dispatch.jsx") -Force
+    if (Test-Path (Join-Path $root "host\barcode.jsx")) {
+        Copy-Item (Join-Path $root "host\barcode.jsx") (Join-Path $hostDir "barcode.jsx") -Force
+    }
 }
 
 $gcc    = "C:\ProgramData\mingw64\mingw64\bin\gcc.exe"
@@ -208,7 +211,7 @@ $webDir = Join-Path $coreOut "assets\web"
 New-Item -ItemType Directory -Force -Path (Join-Path $webDir "js") | Out-Null
 Copy-Item (Join-Path $root "panel\index.html") $webDir -Force
 Copy-Item (Join-Path $root "panel\style.css") $webDir -Force
-Copy-Item (Join-Path $root "panel\js\*") (Join-Path $webDir "js") -Force
+Copy-Item (Join-Path $root "panel\js\*") (Join-Path $webDir "js") -Recurse -Force
 Copy-YunLiFontAssets $webDir (Join-Path $coreOut "assets")
 
 # ---------------- 4. 核心: 内置 csc(FW 4.8) ----------------
@@ -219,7 +222,7 @@ $refArgs = @(
     "/r:System.dll", "/r:System.Core.dll", "/r:System.Drawing.dll",
     "/r:System.Windows.Forms.dll", "/r:System.Web.Extensions.dll",
     "/r:System.IO.Compression.dll", "/r:System.IO.Compression.FileSystem.dll",
-    "/r:System.Xaml.dll",
+    "/r:System.Xaml.dll", "/r:System.Xml.dll",
     "/r:$libs\Microsoft.Web.WebView2.Core.dll",
     "/r:$libs\Microsoft.Web.WebView2.WinForms.dll"
 )
@@ -242,6 +245,7 @@ if (Test-Path (Join-Path $libs "ocr\Microsoft.ML.OnnxRuntime.dll")) {
     )
 }
 $srcs = @("$srcPath", "$enginePath")
+if (Test-Path (Join-Path $root "core\src\BarcodeEngine.cs")) { $srcs += (Join-Path $root "core\src\BarcodeEngine.cs") }
 if (Test-Path (Join-Path $root "core\src\OcrEngine.cs")) { $srcs += (Join-Path $root "core\src\OcrEngine.cs") }
 if (Test-Path (Join-Path $root "core\src\AiEngine.cs")) { $srcs += (Join-Path $root "core\src\AiEngine.cs") }
 if (Test-Path (Join-Path $root "core\src\PdfCurve.cs")) { $srcs += (Join-Path $root "core\src\PdfCurve.cs") }

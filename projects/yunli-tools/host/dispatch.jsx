@@ -15,6 +15,8 @@ var YunLiTools = {
         else if (action === "export") result = YunLiTools.exportTiff(payload);
         else if (action === "spotSelectInspect") result = YunLiTools.spotSelectInspect();
         else if (action === "spotSelectRun") result = YunLiTools.spotSelectRun(payload);
+        else if (action === "barcodeRunAi") result = YunLiTools.barcode(payload, "runAi");
+        else if (action === "barcodeExportAiPsd") result = YunLiTools.barcode(payload, "exportAiPsd");
         else throw new Error("不支持的操作。");
         return JSON.stringify({ ok: true, data: result });
     },
@@ -120,6 +122,24 @@ var YunLiTools = {
         var result = $.global.YUNLI_EXPORT_RESULT;
         $.global.YUNLI_EXPORT_RESULT = null;
         return result || { done: true };
+    },
+
+    // 条码写入当前文档 / 导出 AI·PSD。payload 可能只含 jobFile(核心写入的临时 JSON),
+    // 由 barcode.jsx 自行读取, 避免把上千个矢量拆成 JS 字面量造成注入压力。
+    barcode: function (payload, mode) {
+        var file = new File(YUNLI_HOST_DIR + "/barcode.jsx");
+        if (!file.exists) throw new Error("找不到条码脚本。");
+        $.global.YUNLI_BARCODE = payload || {};
+        $.global.YUNLI_BARCODE_MODE = mode || "";
+        $.global.YUNLI_BARCODE_RESULT = null;
+        try {
+            $.evalFile(file);
+            return $.global.YUNLI_BARCODE_RESULT || { done: true };
+        } finally {
+            $.global.YUNLI_BARCODE_RESULT = null;
+            $.global.YUNLI_BARCODE = null;
+            $.global.YUNLI_BARCODE_MODE = null;
+        }
     },
 
     // 专色百分比选择兜底(原生 IPC 不可用时使用)
