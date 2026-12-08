@@ -4083,17 +4083,66 @@ static int SortSpatialItems(ImposeSlot *slots, int count, const char *order, int
     return 1;
 }
 
-static int ImposeSourceIndex(const char *fill, int index, int dieCount, int itemCount, int bandSize)
+/* 空位分配: k 为当前空位区内的 0-based 序号, emptyCount 为该空位区总格数;
+   返回对象索引, -1 表示留空。 */
+static int ImposeEmptySource(const char *emptyMode, int k, int emptyCount, int itemCount)
 {
-    if (strcmp(fill, "cycle") == 0) return index % itemCount;
-    if (strcmp(fill, "group") == 0) return (int)((int64_t)index * itemCount / dieCount);
-    if (strcmp(fill, "row_repeat") == 0 && itemCount < dieCount) {
-        int groups = 1 + (itemCount - 1) / bandSize;
-        int band = index / bandSize;
-        int group = (int)((int64_t)band * groups / (dieCount / bandSize));
-        index = group * bandSize + index % bandSize;
+    if (emptyCount <= 0 || itemCount <= 0 || k < 0 || k >= emptyCount) return -1;
+    if (strcmp(emptyMode, "last") == 0) return itemCount - 1;
+    if (strcmp(emptyMode, "first") == 0) return 0;
+    if (strcmp(emptyMode, "cycle") == 0) return k % itemCount;
+    if (strcmp(emptyMode, "full_sets") == 0) {
+        int extraSlots = (emptyCount / itemCount) * itemCount;
+        return k < extraSlots ? (k % itemCount) : -1;
     }
-    return index < itemCount ? index : itemCount - 1;
+    return -1; /* "empty" */
+}
+
+/* 排列方案 x 空位处理的最终落位: 返回第 index 格应放的对象索引, -1 表示该格留空。 */
+static int ImposeSlotSource(const char *fill, const char *emptyMode, int index,
+                            int dieCount, int itemCount, int bandSize, int regularGrid)
+{
+    if (dieCount <= 0 || itemCount <= 0 || index < 0 || index >= dieCount) return -1;
+    if (strcmp(fill, "band_equal") == 0) {
+        if (!regularGrid || bandSize <= 0 || dieCount % bandSize != 0) return -1;
+        int bands = dieCount / bandSize;
+        if (bands < itemCount) return -1;
+        int perItem = (bands / itemCount) * bandSize;
+        int mainSlots = perItem * itemCount;
+        if (index < mainSlots) return index / perItem;
+        return ImposeEmptySource(emptyMode, index - mainSlots, dieCount - mainSlots, itemCount);
+    }
+    if (itemCount >= dieCount) return index;
+    if (strcmp(fill, "once") == 0) {
+        if (index < itemCount) return index;
+        return ImposeEmptySource(emptyMode, index - itemCount, dieCount - itemCount, itemCount);
+    }
+    if (strcmp(fill, "cycle") == 0) {
+        int mainSlots = (dieCount / itemCount) * itemCount;
+        if (index < mainSlots) return index % itemCount;
+        return ImposeEmptySource(emptyMode, index - mainSlots, dieCount - mainSlots, itemCount);
+    }
+    if (strcmp(fill, "group") == 0) {
+        int perItem = dieCount / itemCount;
+        int mainSlots = perItem * itemCount;
+        if (index < mainSlots) return index / perItem;
+        return ImposeEmptySource(emptyMode, index - mainSlots, dieCount - mainSlots, itemCount);
+    }
+    if (strcmp(fill, "row_repeat") == 0) {
+        if (!regularGrid || bandSize <= 0 || dieCount % bandSize != 0) return -1;
+        int bands = dieCount / bandSize;
+        int groupBands = 1 + (itemCount - 1) / bandSize;
+        int groupSlots = groupBands * bandSize;
+        int repeatCount = bands / groupBands;
+        int mainSlots = repeatCount * groupSlots;
+        if (index < mainSlots) {
+            int inGroup = index % groupSlots;
+            if (inGroup < itemCount) return inGroup;
+            return ImposeEmptySource(emptyMode, inGroup - itemCount, groupSlots - itemCount, itemCount);
+        }
+        return ImposeEmptySource(emptyMode, index - mainSlots, dieCount - mainSlots, itemCount);
+    }
+    return index < itemCount ? index : -1;
 }
 
 static ImposeSlot *ReadImposeSlots(const ArtVec *vec)
@@ -4213,32 +4262,68 @@ static void HandleImposeRun(const char *req, StrBuf *out, const ArtVec *dieCuts,
         SbAppend(out, "{\"ok\":false,\"error\":\"当前 Illustrator 缺少拼版所需的变换接口。\"}");
         return;
     }
-    char placement[16], order[24], fill[16], itemOrder[16], rotation[16];
+    char placement[16], order[24], fill[24], emptyMode[24], itemOrder[16], rotation[16];
     if (!JsonGetStr(req, "placement", placement, sizeof(placement)) || !*placement) strcpy(placement, "move");
     if (!JsonGetStr(req, "order", order, sizeof(order)) || !*order) strcpy(order, "h-lr-tb");
     if (!JsonGetStr(req, "fillMode", fill, sizeof(fill)) || !*fill) strcpy(fill, "once");
+    /* 旧版把「排列」和「补空」揉在 fillMode 一个字段里, 这里映射成两个维度。 */
+    int hasEmpty = JsonGetStr(req, "emptyMode", emptyMode, sizeof(emptyMode)) && *emptyMode;
+    if (!hasEmpty) {
+        if (strcmp(fill, "tail") == 0) strcpy(emptyMode, "last");
+        else if (strcmp(fill, "equal_cycle") == 0) strcpy(emptyMode, "cycle");
+        else if (strcmp(fill, "cycle") == 0) strcpy(emptyMode, "cycle");
+        else if (strcmp(fill, "row_repeat") == 0) strcpy(emptyMode, "last");
+        else strcpy(emptyMode, "empty");
+        if (strcmp(fill, "tail") == 0 || strcmp(fill, "equal_cycle") == 0) strcpy(fill, "band_equal");
+    }
     if (!JsonGetStr(req, "itemOrder", itemOrder, sizeof(itemOrder)) || !*itemOrder) strcpy(itemOrder, "pos_h");
     if (!JsonGetStr(req, "rotation", rotation, sizeof(rotation)) || !*rotation) strcpy(rotation, "0");
     int move = strcmp(placement, "copy") != 0;
     int repeatBands = strcmp(fill, "row_repeat") == 0;
-    int fillsSlots = repeatBands || strcmp(fill, "tail") == 0 ||
-        strcmp(fill, "cycle") == 0 || strcmp(fill, "group") == 0;
+    int bandEqual = strcmp(fill, "band_equal") == 0;
     int rows, cols, ignoredRows, ignoredCols, regularGrid;
-    int placeCount = fillsSlots || dieCount < itemCount ? dieCount : itemCount;
     ImposeSlot *slots = ReadImposeSlots(dieCuts);
     ImposeSlot *srcs = ReadImposeSlots(items);
-    ImposePlacement *placements = calloc((size_t)placeCount, sizeof(*placements));
+    ImposePlacement *placements = NULL;
     int *remaining = calloc((size_t)itemCount, sizeof(*remaining));
-    ArtVec results = { malloc((size_t)placeCount * sizeof(*results.items)), 0, placeCount };
-    if (!slots || !srcs || !placements || !remaining || !results.items ||
+    ArtVec results = {0};
+    if (!slots || !srcs || !remaining ||
         !SortSpatialItems(slots, dieCount, order, &rows, &cols, &regularGrid) ||
         (strcmp(itemOrder, "layer") != 0 && !SortSpatialItems(srcs, itemCount,
             strcmp(itemOrder, "pos_v") == 0 ? "v-tb-lr" : "h-lr-tb", &ignoredRows, &ignoredCols, NULL))) {
         SbAppend(out, "{\"ok\":false,\"error\":\"无法读取拼版边界，请检查图层内的对象。\"}");
         goto done;
     }
+    int bandSize = order[0] == 'v' ? rows : cols;
+    /* 旧版把「末尾补齐/均等循环补」直接当成 band_equal; 不能整行均分时回退按格均分。 */
+    if (!hasEmpty && bandEqual) {
+        int bands = bandSize > 0 ? dieCount / bandSize : 0;
+        if (!regularGrid || bandSize <= 0 || dieCount % bandSize != 0 || bands < itemCount) {
+            strcpy(fill, "group");
+            bandEqual = 0;
+        }
+    }
     if (repeatBands && !regularGrid && itemCount < dieCount) {
         SbAppend(out, "{\"ok\":false,\"error\":\"整行复排需要对齐且完整的刀线网格。\"}");
+        goto done;
+    }
+    if (bandEqual) {
+        /* 只按整行(列)均等分配, 无法整除时明确拒绝, 避免排出版面错位。 */
+        int vertical = order[0] == 'v';
+        int bands = bandSize > 0 ? dieCount / bandSize : 0;
+        if (!regularGrid || bandSize <= 0 || dieCount % bandSize != 0) {
+            SbAppend(out, "{\"ok\":false,\"error\":\"按整行均等需要对齐且完整的刀线网格。\"}");
+            goto done;
+        }
+        if (itemCount > bands) {
+            SbAppendFmt(out, "{\"ok\":false,\"error\":\"当前仅 %d %s，对象数超过%s数，请换%s或调整排列方案。\"}",
+                bands, vertical ? "列" : "行", vertical ? "列" : "行", vertical ? "横向顺序" : "纵向顺序");
+            goto done;
+        }
+    }
+    placements = calloc((size_t)dieCount, sizeof(*placements));
+    if (!placements) {
+        SbAppend(out, "{\"ok\":false,\"error\":\"内存不足，请减少拼版格位后重试。\"}");
         goto done;
     }
     for (int i = 1; strcmp(itemOrder, "layer") == 0 && i < itemCount; i++) {
@@ -4252,21 +4337,32 @@ static void HandleImposeRun(const char *req, StrBuf *out, const ArtVec *dieCuts,
         }
         srcs[j] = key;
     }
-    int unused = itemCount;
-    int bandSize = order[0] == 'v' ? rows : cols;
-    for (int i = 0; i < placeCount; i++) {
-        int source = ImposeSourceIndex(fill, i, dieCount, itemCount, bandSize);
+    int unused = itemCount, placeCount = 0;
+    for (int i = 0; i < dieCount; i++) {
+        int source = ImposeSlotSource(fill, emptyMode, i, dieCount, itemCount, bandSize, regularGrid);
+        if (source < 0 || source >= itemCount) continue;
         if (remaining[source]++ == 0) unused--;
-        placements[i].source = source;
+        ImposePlacement *next = &placements[placeCount++];
+        next->source = source;
         if (srcs[source].layer == slots[i].layer) {
             AIArtHandle root = NULL;
             if (N.art->GetFirstArtOfLayer(slots[i].layer, &root) != 0 || !root ||
-                !(placements[i].dieAnchor = FindLayerTopChild(slots[i].art, root))) {
+                !(next->dieAnchor = FindLayerTopChild(slots[i].art, root))) {
                 SbAppend(out, "{\"ok\":false,\"error\":\"无法确认刀线在同图层中的叠放位置。\"}");
                 goto done;
             }
         }
-        placements[i].matrix = MakeImposeMatrix(&srcs[source], &slots[i], rotation);
+        next->matrix = MakeImposeMatrix(&srcs[source], &slots[i], rotation);
+    }
+    if (placeCount <= 0) {
+        SbAppend(out, "{\"ok\":false,\"error\":\"当前排列方案没有可放置的格位，请调整排列方案或空位处理。\"}");
+        goto done;
+    }
+    results.items = malloc((size_t)placeCount * sizeof(*results.items));
+    results.cap = placeCount;
+    if (!results.items) {
+        SbAppend(out, "{\"ok\":false,\"error\":\"内存不足，请减少拼版格位后重试。\"}");
+        goto done;
     }
     SetImposeUndoText();
     int placed = 0, moved = 0;

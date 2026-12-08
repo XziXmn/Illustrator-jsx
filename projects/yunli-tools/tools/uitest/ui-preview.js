@@ -230,7 +230,48 @@
           page.setAttribute("data-ui-impose-selection", "result");
           window.dispatchEvent(new Event("yunli:selectionChanged"));
         }
-        var placed = im.fillMode === "once" ? Math.min(dieCount, itemCount) : dieCount;
+        // 模拟桥按 4 行 x 5 列规则网格, 与 native_tools.c 的 ImposeSlotSource 同算法换算。
+        var order = String(im.order || "h-lr-tb");
+        var vertical = order.charAt(0) === "v";
+        var bandSize = vertical ? 4 : 5;
+        var bands = vertical ? 5 : 4;
+        var fill = im.fillMode || "once";
+        var empty = im.emptyMode;
+        if (!empty) {
+          empty = fill === "tail" || fill === "row_repeat" ? "last" : fill === "equal_cycle" ? "cycle" : "empty";
+          if (fill === "tail" || fill === "equal_cycle") fill = "band_equal";
+        }
+        function emptyFilled(mode, count) {
+          if (count <= 0 || mode === "empty") return 0;
+          if (mode === "full_sets") return Math.floor(count / itemCount) * itemCount;
+          return count;
+        }
+        var placed = 0;
+        if (itemCount >= dieCount) {
+          placed = dieCount;
+        } else if (fill === "band_equal") {
+          var perItem = bands >= itemCount ? Math.floor(bands / itemCount) * bandSize : 0;
+          var mainSlots = perItem * itemCount;
+          placed = mainSlots + emptyFilled(empty, dieCount - mainSlots);
+        } else if (fill === "group") {
+          var groupPer = Math.floor(dieCount / itemCount) * itemCount;
+          placed = groupPer + emptyFilled(empty, dieCount - groupPer);
+        } else if (fill === "cycle") {
+          var sets = Math.floor(dieCount / itemCount) * itemCount;
+          placed = sets + emptyFilled(empty, dieCount - sets);
+        } else if (fill === "row_repeat") {
+          var groupBands = 1 + Math.floor((itemCount - 1) / bandSize);
+          var groupSlots = groupBands * bandSize;
+          var repeatCount = Math.floor(bands / groupBands);
+          var mainRepeat = repeatCount * groupSlots;
+          var innerEmpty = groupSlots - itemCount;
+          var outerEmpty = dieCount - mainRepeat;
+          placed = repeatCount * itemCount + repeatCount * emptyFilled(empty, innerEmpty) +
+            emptyFilled(empty, outerEmpty);
+        } else {
+          placed = itemCount + emptyFilled(empty, dieCount - itemCount);
+        }
+        placed = Math.max(0, Math.min(placed, dieCount));
         var used = Math.min(placed, itemCount);
         var moved = im.placement === "move" ? used : 0;
         return reply(message, { placed: placed, moved: moved, copied: placed - moved,

@@ -155,7 +155,7 @@ static const char kSuiteNotifier[]    = "AI Notifier Suite";
 
 #define YUNLI_SHELL_VERSION 2
 #ifndef YUNLI_BASE_VERSION
-#define YUNLI_BASE_VERSION  "0.5.1"
+#define YUNLI_BASE_VERSION  "0.5.2"
 #endif
 
 /* ---------------- 全局状态 ---------------- */

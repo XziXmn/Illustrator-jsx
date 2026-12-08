@@ -5,7 +5,7 @@
 <meta name="viewport" content="width=device-width,initial-scale=1">
 <meta http-equiv="Content-Security-Policy" content="default-src 'self'; img-src 'self' data:; style-src 'self'; script-src 'self' 'wasm-unsafe-eval'; worker-src 'self' blob:; connect-src 'self'; object-src 'none'">
 <title>YunLi 工具箱</title>
-<link rel="stylesheet" href="style.css?v=53">
+<link rel="stylesheet" href="style.css?v=54">
 <link rel="stylesheet" href="font/style.css?v=51">
 <script src="js/theme-boot.js"></script>
 </head>
@@ -365,10 +365,22 @@
               <option value="v-snake-tb">纵向蛇形 · 左上起</option><option value="v-bt-lr">纵向 · 左下起</option>
             </select>
           </label>
-          <label class="field export-param-row"><span class="param-label">填充规则</span>
+          <label class="field export-param-row"><span class="param-label">排列方案</span>
             <select id="im-fill">
-              <option value="once">按序一对一</option><option value="cycle">循环铺满</option><option value="group">连续均分</option>
-              <option value="tail">末尾补齐</option><option value="row_repeat" title="按格位顺序逐行或逐列复排">整行复排</option>
+              <option value="band_equal" title="每款占完整行或列，横向按行、纵向按列">按整行均等</option>
+              <option value="group" title="按总格数把每款连续均分排列">按格均等</option>
+              <option value="cycle" title="按顺序成套轮流循环排列">循环交替</option>
+              <option value="row_repeat" title="多款合占整组行或列后重复排列">整行复排</option>
+              <option value="once" title="每款按顺序只排一格，剩余按空位处理">按序一遍</option>
+            </select>
+          </label>
+          <label class="field export-param-row"><span class="param-label">空位处理</span>
+            <select id="im-empty">
+              <option value="empty" title="空余格位不放置，保持每款张数一致">留空</option>
+              <option value="last" title="用最后一款填满所有空位">补最后一款</option>
+              <option value="first" title="用第一款填满所有空位">补第一款</option>
+              <option value="cycle" title="从第一款起按顺序循环填满所有空位">顺序循环补满</option>
+              <option value="full_sets" title="空位能排几整套就补几套，剩余零头留空">仅补整套</option>
             </select>
           </label>
           <label class="field export-param-row"><span class="param-label">对象顺序</span>
@@ -378,6 +390,8 @@
             <select id="im-rotate"><option value="0">保持原方向</option><option value="90">顺时针 90°</option><option value="180">旋转 180°</option><option value="270">逆时针 90°</option><option value="auto">自动贴合横竖</option></select>
           </label>
         </div>
+        <div id="im-preview-rule" class="rule" hidden></div>
+        <p id="im-preview" class="hint split-meta impose-preview" hidden></p>
         <div id="im-recommendation" class="impose-meta-row" hidden>
           <p id="im-recommendation-text" class="hint split-meta"></p>
           <button id="im-apply-recommendation" class="link" type="button">应用推荐</button>
@@ -759,7 +773,7 @@
 <script src="js/export-preview.js?v=51"></script>
 <script src="js/tools.js?v=52"></script>
 <script src="js/pdf.js?v=51"></script>
-<script src="js/spot-tools.js?v=52"></script>
+<script src="js/spot-tools.js?v=54"></script>
 <script src="js/vendor/bwip-js-min.js?v=53"></script>
 <script src="js/barcode.js?v=55"></script>
 </body>

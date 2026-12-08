@@ -41,7 +41,7 @@ namespace YunLi.Core
 {
     internal static class Program
     {
-        public const string Version = "0.5.1";
+        public const string Version = "0.5.2";
 
         internal static string AipPath;
         internal static string HostPath;

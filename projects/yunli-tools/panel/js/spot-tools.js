@@ -571,8 +571,9 @@
   var imposeRefreshQueued = false;
   var imposeSelTimer = null;
   var imposeRecommendation = null;
-  var imposeManual = { fill: false, rotation: false };
+  var imposeManual = { fill: false, empty: false, rotation: false };
   var imposeFill = $("im-fill");
+  var imposeEmpty = $("im-empty");
   var imposeRotate = $("im-rotate");
   $("im-refresh").appendChild(YunLiUI.icon("refresh"));
 
@@ -668,9 +669,104 @@
 
   function imposeFillIssue() {
     if (imposeFill.value === "row_repeat" && !imposeState.regularGrid) {
-      return { text: "整行复排需要规则的矩形格位，请调整填充规则。", tone: "err" };
+      return { text: "整行复排需要规则的矩形格位，请调整排列方案。", tone: "err" };
+    }
+    if (imposeFill.value === "band_equal") {
+      if (!imposeState.regularGrid) {
+        return { text: "按整行均等需要规则的矩形格位，请调整排列方案。", tone: "err" };
+      }
+      var verticalOrder = $("im-order").value.charAt(0) === "v";
+      var bandCount = verticalOrder ? imposeState.cols : imposeState.rows;
+      if (bandCount && imposeState.itemCount > bandCount) {
+        var axis = verticalOrder ? "列" : "行";
+        return { text: "当前仅 " + bandCount + " " + axis + "，对象数超过" + axis + "数，请换" +
+          (verticalOrder ? "横向顺序" : "纵向顺序") + "或调整排列方案。", tone: "err" };
+      }
     }
     return null;
+  }
+
+  // 与 native_tools.c 的 ImposeSlotSource 同一套算法, 保证预估与实际拼版一致。
+  function imposeEmptyFilled(emptyMode, emptyCount, itemCount) {
+    if (emptyCount <= 0) return 0;
+    if (emptyMode === "empty") return 0;
+    if (emptyMode === "full_sets") return Math.floor(emptyCount / itemCount) * itemCount;
+    return emptyCount;
+  }
+
+  function computeImposePlan(fill, emptyMode) {
+    var plan = { valid: false, rawEmpty: 0, placed: 0, emptySlots: 0, text: "" };
+    var slots = imposeState.dieCount || 0;
+    var items = imposeState.itemCount || 0;
+    if (!slots || !items || imposeIssue()) return plan;
+    var vertical = $("im-order").value.charAt(0) === "v";
+    var bandSize = vertical ? imposeState.rows : imposeState.cols;
+    var bands = vertical ? imposeState.cols : imposeState.rows;
+    var axis = vertical ? "列" : "行";
+    plan.valid = true;
+    if (items >= slots) {
+      plan.placed = slots;
+      plan.text = "预计：前 " + slots + " 个对象一对一排满" +
+        (items > slots ? "（余 " + (items - slots) + " 个不排）" : "");
+      return plan;
+    }
+    var mainText = "", groups = 0;
+    if (fill === "band_equal") {
+      var bandsPerItem = Math.floor(bands / items);
+      var bandPerItem = bandsPerItem * bandSize;
+      groups = bandPerItem * items;
+      plan.rawEmpty = slots - groups;
+      mainText = bandsPerItem > 1
+        ? "前 " + (bandsPerItem * items) + " " + axis + "每款 " + bandsPerItem + " " + axis + "（各 " + bandPerItem + " 格）"
+        : "前 " + items + " " + axis + "每款 " + bandPerItem + " 格";
+    } else if (fill === "group") {
+      var perItem = Math.floor(slots / items);
+      groups = perItem * items;
+      plan.rawEmpty = slots - groups;
+      mainText = "前 " + groups + " 格每款连续 " + perItem + " 格";
+    } else if (fill === "cycle") {
+      var sets = Math.floor(slots / items);
+      groups = sets * items;
+      plan.rawEmpty = slots - groups;
+      mainText = "前 " + sets + " 套共 " + groups + " 格";
+    } else if (fill === "row_repeat") {
+      var groupBands = 1 + Math.floor((items - 1) / bandSize);
+      var groupSlots = groupBands * bandSize;
+      var repeatCount = Math.floor(bands / groupBands);
+      var innerEmpty = groupSlots - items;
+      var outerEmpty = slots - repeatCount * groupSlots;
+      plan.innerEmpty = innerEmpty;
+      plan.outerEmpty = outerEmpty;
+      plan.repeatCount = repeatCount;
+      plan.groupBands = groupBands;
+      plan.rawEmpty = repeatCount * innerEmpty + outerEmpty;
+      groups = repeatCount * groupSlots;
+      mainText = "每 " + groupBands + " " + axis + "一组复排 " + repeatCount + " 组（每组 " + items + " 个）";
+    } else {
+      groups = items;
+      plan.rawEmpty = slots - items;
+      mainText = "前 " + items + " 格各 1 个";
+    }
+    var filledEmpty = fill === "row_repeat"
+      ? plan.repeatCount * imposeEmptyFilled(emptyMode, plan.innerEmpty, items) +
+        imposeEmptyFilled(emptyMode, plan.outerEmpty, items)
+      : imposeEmptyFilled(emptyMode, plan.rawEmpty, items);
+    plan.placed = (slots - plan.rawEmpty) + filledEmpty;
+    plan.emptySlots = slots - plan.placed;
+    if (!plan.rawEmpty) {
+      plan.text = "预计：" + mainText + "，共 " + slots + " 格整排";
+      return plan;
+    }
+    var tailText;
+    if (emptyMode === "empty") tailText = "余位留空（共拼 " + plan.placed + " 格）";
+    else if (emptyMode === "last") tailText = "余位补末款（共拼 " + plan.placed + " 格）";
+    else if (emptyMode === "first") tailText = "余位补首款（共拼 " + plan.placed + " 格）";
+    else if (emptyMode === "cycle") tailText = "余位循环补满（共拼 " + plan.placed + " 格）";
+    else tailText = filledEmpty
+      ? "余位补 " + Math.round(filledEmpty / items) + " 套，留空 " + plan.emptySlots + " 格（共拼 " + plan.placed + " 格）"
+      : "余位不足一套，留空 " + plan.emptySlots + " 格（共拼 " + plan.placed + " 格）";
+    plan.text = "预计：" + mainText + " · " + tailText;
+    return plan;
   }
 
   function recommendImpose() {
@@ -678,36 +774,61 @@
     var items = imposeState.itemCount;
     if (!slots || !items || imposeState.selectionIsResult) return null;
 
-    var fill = "once";
-    if (items < slots) {
-      var vertical = $("im-order").value.charAt(0) === "v";
-      var bandSize = vertical ? imposeState.rows : imposeState.cols;
-      var bands = vertical ? imposeState.cols : imposeState.rows;
-      var groups = bandSize > 0 ? Math.ceil(items / bandSize) : 0;
-      if (items === 1) fill = "cycle";
-      else if (slots - items <= 2) fill = "tail";
-      else if (imposeState.regularGrid && groups >= 2 && bands >= groups * 2 && bands % groups === 0) fill = "row_repeat";
-      else if (slots % items === 0) fill = "group";
-      else fill = "cycle";
+    var fill = "once", empty = "empty";
+    var vertical = $("im-order").value.charAt(0) === "v";
+    var bandSize = vertical ? imposeState.rows : imposeState.cols;
+    var bands = vertical ? imposeState.cols : imposeState.rows;
+    var groupBands = bandSize > 0 ? Math.ceil(items / bandSize) : 0;
+    if (items >= slots) {
+      fill = "once";
+      empty = "empty";
+    } else if (items === 1) {
+      fill = "cycle";
+      empty = "cycle";
+    } else if (slots - items <= 2) {
+      fill = "once";
+      empty = "last";
+    } else if (imposeState.regularGrid && groupBands >= 2 && bands % groupBands === 0 &&
+               bands / groupBands >= 2) {
+      fill = "row_repeat";
+      empty = "last";
+    } else if (imposeState.regularGrid && bands >= items && bands % items === 0) {
+      fill = "band_equal";
+      empty = "empty";
+    } else if (imposeState.regularGrid && bands >= items) {
+      fill = "band_equal";
+      empty = "cycle";
+    } else if (slots % items === 0) {
+      fill = "group";
+      empty = "empty";
+    } else {
+      fill = "cycle";
+      empty = "cycle";
     }
     var slotOrientation = imposeState.slotOrientation;
     var itemOrientation = imposeState.itemOrientation;
     var rotation = slotOrientation && itemOrientation && slotOrientation !== itemOrientation ? "auto" : "0";
-    return { fill: fill, rotation: rotation };
+    return { fill: fill, empty: empty, rotation: rotation };
   }
 
   function refreshImposeRecommendation() {
     imposeRecommendation = recommendImpose();
     if (!imposeRecommendation) return;
     if (!imposeManual.fill) imposeFill.value = imposeRecommendation.fill;
+    if (!imposeManual.empty) imposeEmpty.value = imposeRecommendation.empty;
     if (!imposeManual.rotation) imposeRotate.value = imposeRecommendation.rotation;
   }
 
-  function paintImposeRecommendation() {
+  function paintImposeRecommendation(plan) {
+    if (!plan) plan = computeImposePlan(imposeFill.value, imposeEmpty.value);
     var changes = [];
     if (imposeRecommendation) {
       if (imposeRecommendation.fill !== imposeFill.value) {
         changes.push(imposeFill.querySelector('[value="' + imposeRecommendation.fill + '"]').textContent);
+      }
+      // 没有空位时, 补空方式无意义, 不提示。
+      if (plan && plan.rawEmpty > 0 && imposeRecommendation.empty !== imposeEmpty.value) {
+        changes.push(imposeEmpty.querySelector('[value="' + imposeRecommendation.empty + '"]').textContent);
       }
       if (imposeRecommendation.rotation !== imposeRotate.value) {
         changes.push(imposeRotate.querySelector('[value="' + imposeRecommendation.rotation + '"]').textContent);
@@ -748,7 +869,15 @@
     imposeModes.forEach(function (mode) { $("im-tab-" + mode).disabled = imposeBusy; });
     $("im-refresh").disabled = imposeBusy;
     $("im-run").disabled = imposeBusy || Boolean(imposeIssue());
-    paintImposeRecommendation();
+    var plan = computeImposePlan(imposeFill.value, imposeEmpty.value);
+    imposeEmpty.disabled = imposeBusy || !plan.valid || plan.rawEmpty === 0;
+    var previewRule = $("im-preview-rule");
+    var preview = $("im-preview");
+    var showPreview = plan.valid && Boolean(plan.text);
+    previewRule.hidden = !showPreview;
+    preview.hidden = !showPreview;
+    preview.textContent = showPreview ? plan.text : "";
+    paintImposeRecommendation(plan);
   }
 
   function applyImposeState(data) {
@@ -832,6 +961,11 @@
     paintImposeState();
     showImposeStatus();
   });
+  imposeEmpty.addEventListener("change", function () {
+    imposeManual.empty = true;
+    paintImposeState();
+    showImposeStatus();
+  });
   imposeRotate.addEventListener("change", function () {
     imposeManual.rotation = true;
     paintImposeRecommendation();
@@ -839,9 +973,11 @@
   $("im-order").addEventListener("change", function () {
     refreshImposeRecommendation();
     paintImposeState();
+    showImposeStatus();
   });
   $("im-apply-recommendation").addEventListener("click", function () {
     imposeManual.fill = false;
+    imposeManual.empty = false;
     imposeManual.rotation = false;
     refreshImposeRecommendation();
     paintImposeState();
@@ -851,7 +987,8 @@
     requestImpose("imposeRun", {
       placement: imposePlacement.dataset.value,
       order: $("im-order").value,
-      fillMode: $("im-fill").value,
+      fillMode: imposeFill.value,
+      emptyMode: imposeEmpty.value,
       itemOrder: $("im-item-order").value,
       rotation: $("im-rotate").value
     });

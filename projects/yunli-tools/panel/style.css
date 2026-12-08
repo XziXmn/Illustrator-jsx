@@ -260,6 +260,8 @@ a.tool-entry:hover { background:var(--subtle); }
 .impose-count { margin-inline-start:2px; font-variant-numeric:tabular-nums; }
 .impose-meta-row .hint { margin:0; min-width:0; }
 #im-recommendation { margin-top:var(--item-gap); }
+.impose-preview { margin:0; font-variant-numeric:tabular-nums; }
+#im-preview-rule { margin-top:var(--item-gap); }
 .impose-meta-row .link { flex:none; padding:0; white-space:nowrap; }
 #view-impose .status { white-space:normal; }
 .bm-params-zone { --param-choice-width:136px; }

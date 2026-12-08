@@ -146,7 +146,7 @@ async function routeAssets(page) {
         assert.deepEqual(result.modesHeights,[28],label + " 拼版页签尺寸");
         assert.deepEqual(await panel.locator(".segmented").evaluate(el => [el.offsetWidth, el.offsetHeight]),[136,24],label + " 排布方式控件尺寸");
         const selects = panel.locator("select:visible");
-        assert.equal(await selects.count(),surface === "impose-object" ? 4 : 6,label + " 可见选择器数量");
+        assert.equal(await selects.count(),surface === "impose-object" ? 5 : 7,label + " 可见选择器数量");
         assert.ok(await selects.evaluateAll(els => els.every(el => el.offsetWidth === 136 && el.offsetHeight === 24)),label + " 拼版选择器尺寸");
         if (surface === "impose-object") {
           assert.ok(await panel.locator(".impose-pick-btn").evaluateAll(els => els.length === 2 && els.every(el =>
@@ -491,6 +491,8 @@ async function routeAssets(page) {
     const imDieCount = impose.locator("#im-die-count");
     const imItemCount = impose.locator("#im-item-count");
     const imFill = impose.locator("#im-fill");
+    const imEmpty = impose.locator("#im-empty");
+    const imPreview = impose.locator("#im-preview");
     const imRotate = impose.locator("#im-rotate");
     const emptyObjectStatus = "请在画布中选中刀线，再点击「识别刀线」。";
     const setImposeSelection = count => imRoot.evaluate((el, value) => {
@@ -513,7 +515,7 @@ async function routeAssets(page) {
     await impose.getByText(/已拼 20 格.*移动 16 个.*复制 4 个/).waitFor();
     assert.deepEqual(JSON.parse(await imRoot.getAttribute("data-ui-impose")), {
       dieLayerId:"doc1:die", itemLayerId:"doc1:cards", sourceMode:"layer", placement:"move", order:"h-lr-tb",
-      fillMode:"cycle", itemOrder:"pos_h", rotation:"0"
+      fillMode:"cycle", emptyMode:"cycle", itemOrder:"pos_h", rotation:"0"
     });
     await setImposeState("reordered");
     await imRefresh.click();
@@ -552,7 +554,7 @@ async function routeAssets(page) {
     await impose.getByText(/已拼 20 格.*复制 20 个/).waitFor();
     assert.deepEqual(JSON.parse(await impose.locator("html").getAttribute("data-ui-impose")), {
       dieLayerId:"doc1:die", itemLayerId:"doc1:cards", sourceMode:"layer", placement:"copy", order:"v-snake-tb",
-      fillMode:"cycle", itemOrder:"pos_v", rotation:"90"
+      fillMode:"cycle", emptyMode:"cycle", itemOrder:"pos_v", rotation:"90"
     });
     await imLayerTab.focus();
     await imLayerTab.press("ArrowRight");
@@ -594,7 +596,8 @@ async function routeAssets(page) {
     await imRun.click();
     await impose.getByText(/已拼 20 格.*复制 20 个/).waitFor();
     assert.deepEqual(JSON.parse(await imRoot.getAttribute("data-ui-impose")), {
-      sourceMode:"object", placement:"copy", order:"v-snake-tb", fillMode:"cycle", itemOrder:"pos_v", rotation:"90"
+      sourceMode:"object", placement:"copy", order:"v-snake-tb", fillMode:"cycle", emptyMode:"cycle",
+      itemOrder:"pos_v", rotation:"90"
     });
     await imLayerTab.click();
     await ready();
@@ -650,22 +653,69 @@ async function routeAssets(page) {
     await imPickDie.click();
     await expectImposeStatus("已识别刀线。选中图稿后将自动识别对象。");
     await impose.locator("#im-order").selectOption("h-lr-tb");
+    const recommendation = impose.getByRole("button", {name:"应用推荐"});
+    // 20 格 3 款: 推荐按整行均等 + 顺序循环补满, 预估摘要实时可见
+    await setImposeSelection(3);
+    await ready();
+    await recommendation.click();
+    assert.equal(await imFill.inputValue(), "band_equal");
+    assert.equal(await imEmpty.inputValue(), "cycle");
+    assert.equal(await imEmpty.isDisabled(), false);
+    assert.match(await imPreview.textContent(), /前 3 行每款 5 格.*余位循环补满（共拼 20 格）/);
+    await imEmpty.selectOption("empty");
+    assert.match(await imPreview.textContent(), /余位留空（共拼 15 格）/);
+    await imRun.click();
+    await impose.getByText(/已拼 15 格.*留空 5 格/).waitFor();
+    assert.deepEqual(JSON.parse(await imRoot.getAttribute("data-ui-impose")), {
+      sourceMode:"object", placement:"copy", order:"h-lr-tb", fillMode:"band_equal", emptyMode:"empty",
+      itemOrder:"pos_v", rotation:"0"
+    });
+    await setImposeSelection(3);
+    await ready();
+    await imEmpty.selectOption("full_sets");
+    assert.match(await imPreview.textContent(), /余位补 1 套，留空 2 格（共拼 18 格）/);
+    await imRun.click();
+    await impose.getByText(/已拼 18 格.*留空 2 格/).waitFor();
+    // 锁定排列方案后, 对象数超过可均分的行数应禁用并提示
+    await imFill.selectOption("group");
+    await imFill.selectOption("band_equal");
+    await setImposeSelection(9);
+    await expectImposeStatus("当前仅 4 行，对象数超过行数，请换纵向顺序或调整排列方案。");
+    await impose.waitForFunction(() => document.getElementById("im-run").disabled);
+    assert.ok(await imPreview.isHidden());
+    await recommendation.click();
+    await ready();
+    assert.equal(await imFill.inputValue(), "row_repeat");
+    assert.equal(await imEmpty.inputValue(), "last");
+    assert.equal(await imRotate.inputValue(), "auto");
+    assert.equal(await imEmpty.isDisabled(), false);
+    await imEmpty.selectOption("empty");
+    assert.match(await imPreview.textContent(), /每 2 行一组复排 2 组（每组 9 个）.*余位留空（共拼 18 格）/);
+    await imRun.click();
+    await impose.getByText(/已拼 18 格.*留空 2 格/).waitFor();
     await setImposeSelection(9);
     await ready();
-    const recommendation = impose.getByRole("button", {name:"应用推荐"});
-    await recommendation.click();
-    assert.equal(await imFill.inputValue(), "row_repeat");
-    assert.equal(await imRotate.inputValue(), "auto");
+    await imEmpty.selectOption("last");
+    assert.match(await imPreview.textContent(), /余位补末款（共拼 20 格）/);
     await imRun.click();
     await impose.getByText(/已拼 20 格.*复制 20 个/).waitFor();
     assert.equal(JSON.parse(await imRoot.getAttribute("data-ui-impose")).fillMode, "row_repeat");
+    // items=18 < 20 且仅余 2 格: 推荐按序一遍 + 补末款, 与当前值一致故推荐条自动隐藏
     await setImposeSelection(18);
     await ready();
-    assert.equal(await imFill.inputValue(), "tail");
+    assert.equal(await imFill.inputValue(), "once");
+    assert.equal(await imEmpty.inputValue(), "last");
     assert.equal(await imRotate.inputValue(), "0");
+    assert.match(await imPreview.textContent(), /前 18 格各 1 个.*余位补末款（共拼 20 格）/);
     await imRun.click();
     await impose.getByText(/已拼 20 格.*复制 20 个/).waitFor();
-    assert.equal(JSON.parse(await imRoot.getAttribute("data-ui-impose")).fillMode, "tail");
+    assert.equal(JSON.parse(await imRoot.getAttribute("data-ui-impose")).emptyMode, "last");
+    // 20 格 4 款整除: 无余位时空位处理自动禁用
+    await setImposeSelection(4);
+    await ready();
+    assert.equal(await imFill.inputValue(), "band_equal");
+    assert.equal(await imEmpty.isDisabled(), true);
+    assert.match(await imPreview.textContent(), /前 4 行每款 5 格，共 20 格整排/);
     await setImposeState("new-doc");
     await setImposeSelection(1);
     await expectImposeStatus(emptyObjectStatus);
