@@ -8,9 +8,12 @@
       foot.querySelector('[data-mode="' + mode + '"]').hidden = document.getElementById("tab-" + mode).getAttribute("aria-selected") !== "true";
     });
   }
-  new MutationObserver(syncActions).observe(document.querySelector(".modes"), {
-    subtree: true, attributes: true, attributeFilter: ["aria-selected"]
-  });
+  var modeBar = document.querySelector("#view-fonts .modes");
+  if (modeBar) {
+    new MutationObserver(syncActions).observe(modeBar, {
+      subtree: true, attributes: true, attributeFilter: ["aria-selected"]
+    });
+  }
   syncActions();
 
   // 导航和主题统一由 nav.js 负责，此处仅补充字体校对交互。

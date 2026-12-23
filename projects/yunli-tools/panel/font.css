@@ -28,11 +28,11 @@
 .font-page .cand,.font-page .confirm { min-height:var(--control-height); padding:2px 8px; }
 .font-page .cand.on { border-color:var(--brand); color:var(--link); background:var(--wash); }
 .font-page .cand.far { color:var(--muted); }
-.font-page .manual-font,.font-page .row-details select { margin-top:var(--item-gap); }
+.font-page .manual-font,.font-page .row-details select,.font-page .row-details .yl-select { margin-top:var(--item-gap); }
 .font-page details summary { cursor:pointer; color:var(--muted); }
 .font-page .settings { margin-top:var(--section-gap); padding-top:var(--item-gap); border-top:1px solid var(--line); }
 .font-page .settings>label { display:flex; flex-wrap:wrap; align-items:center; gap:var(--item-gap); margin-top:var(--row-gap); }
-.font-page .settings select { width:auto; max-width:100%; }
+.font-page .settings select,.font-page .settings .yl-select { width:auto; min-width:88px; max-width:100%; }
 .font-page .settings .link { display:inline-block; margin:8px 12px 0 0; }
 .font-page .latin-font { margin-top:var(--section-gap); padding-top:var(--section-gap); border-top:1px solid var(--line); }
 .font-suggest { position:fixed; z-index:10; max-height:200px; overflow:auto; padding:4px; border-radius:var(--radius); border:1px solid var(--control-line); background:var(--popover); backdrop-filter:blur(12px); box-shadow:0 4px 16px #0002; }

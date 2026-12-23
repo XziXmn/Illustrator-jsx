@@ -97,40 +97,147 @@
     }
 
     function makeBackground(style) {
-        if (!style || style.bgTrans) return null;
-        var rgb = parseHex(style.bg, [255, 255, 255]);
-        var c = new RGBColor();
-        c.red = rgb[0];
-        c.green = rgb[1];
-        c.blue = rgb[2];
-        return c;
+        if (!style) return null;
+        var modeName = style.colorMode ? String(style.colorMode) : "k100";
+        if (modeName === "custom") {
+            if (style.bgTrans) return null;
+            var rgb = parseHex(style.bg, [255, 255, 255]);
+            var c = new RGBColor();
+            c.red = rgb[0];
+            c.green = rgb[1];
+            c.blue = rgb[2];
+            return c;
+        }
+        if (style.bgTrans) return null;
+        var white = new CMYKColor();
+        white.cyan = 0;
+        white.magenta = 0;
+        white.yellow = 0;
+        white.black = 0;
+        return white;
+    }
+
+    function copySpotToDoc(srcDoc, dstDoc, spotName) {
+        if (!spotName || !srcDoc || !dstDoc) return;
+        var src = findSpot(srcDoc, spotName);
+        if (!src) return;
+        if (findSpot(dstDoc, spotName)) return;
+        var dst = null;
+        try { dst = dstDoc.spots.add(); } catch (eAdd) { dst = null; }
+        if (!dst) return;
+        try { dst.name = String(src.name || spotName); } catch (eName) {}
+        if (src.colorType !== undefined) {
+            try { dst.colorType = src.colorType; } catch (eType) {}
+        }
+        try {
+            var col = src.color;
+            if (col) {
+                var copied = null;
+                if (col.typename === "CMYKColor") {
+                    copied = new CMYKColor();
+                    copied.cyan = Number(col.cyan) || 0;
+                    copied.magenta = Number(col.magenta) || 0;
+                    copied.yellow = Number(col.yellow) || 0;
+                    copied.black = Number(col.black) || 0;
+                } else if (col.typename === "RGBColor") {
+                    copied = new RGBColor();
+                    copied.red = Number(col.red) || 0;
+                    copied.green = Number(col.green) || 0;
+                    copied.blue = Number(col.blue) || 0;
+                } else if (col.typename === "LabColor") {
+                    copied = new LabColor();
+                    copied.l = Number(col.l) || 0;
+                    copied.a = Number(col.a) || 0;
+                    copied.b = Number(col.b) || 0;
+                } else if (col.typename === "GrayColor") {
+                    copied = new GrayColor();
+                    copied.gray = Number(col.gray) || 0;
+                }
+                if (copied) dst.color = copied;
+            }
+        } catch (eColor) {}
+        try {
+            if (src.tint !== undefined && dst.tint !== undefined) dst.tint = Number(src.tint);
+        } catch (eTint) {}
     }
 
     // ---------------------------------------------------------------- 字体
 
-    function resolveFont(name) {
+    var fontCache = {};
+
+    function pushFontUnique(list, f) {
+        if (!f) return;
+        for (var k = 0; k < list.length; k++) if (list[k] === f) return;
+        list.push(f);
+    }
+
+    function pickFontFromList(list, wantBold, wantItalic) {
+        if (!list || !list.length) return null;
+        var i;
+        if (wantBold || wantItalic) {
+            for (i = 0; i < list.length; i++) {
+                var f = list[i];
+                if (!f) continue;
+                var st = "";
+                try { st = String(f.style || "").toUpperCase(); } catch (eS) {}
+                var isBold = st.indexOf("BOLD") >= 0 || st.indexOf("HEAVY") >= 0 || st.indexOf("BLACK") >= 0;
+                var isItalic = st.indexOf("ITALIC") >= 0 || st.indexOf("OBLIQUE") >= 0;
+                if (wantBold && !isBold) continue;
+                if (wantItalic && !isItalic) continue;
+                return f;
+            }
+        }
+        for (i = 0; i < list.length; i++) {
+            var g = list[i];
+            if (!g) continue;
+            var st2 = "";
+            try { st2 = String(g.style || "").toUpperCase(); } catch (eS2) {}
+            if (st2.indexOf("BOLD") === -1 && st2.indexOf("ITALIC") === -1 && st2.indexOf("OBLIQUE") === -1 && st2.indexOf("HEAVY") === -1 && st2.indexOf("BLACK") === -1) {
+                return g;
+            }
+        }
+        return list[0] || null;
+    }
+
+    function resolveFont(name, bold, italic) {
         var fonts = app.textFonts;
         if (!fonts || fonts.length === 0) return null;
         var wanted = name ? String(name) : "";
-        var i;
+        var wantBold = !!bold;
+        var wantItalic = !!italic;
+        var cacheKey = wanted + "|" + (wantBold ? "b" : "") + (wantItalic ? "i" : "");
+        if (fontCache[cacheKey]) return fontCache[cacheKey];
+        var i, p;
+        var family = [];
         if (wanted) {
-            try { return fonts.getByName(wanted); } catch (eByName) {}
+            try { pushFontUnique(family, fonts.getByName(wanted)); } catch (eByName) {}
             for (i = 0; i < fonts.length; i++) {
                 try {
-                    if (String(fonts[i].family) === wanted || String(fonts[i].name) === wanted) return fonts[i];
+                    var fam = String(fonts[i].family || "");
+                    var nm = String(fonts[i].name || "");
+                    if (fam === wanted || nm === wanted) pushFontUnique(family, fonts[i]);
                 } catch (eF) {}
             }
         }
-        // 回退: 优先 Helvetica / Arial / 首个可用字体
-        var prefer = ["Helvetica", "Arial", "MyriadPro-Regular", "SimHei", "MicrosoftYaHei"];
-        var p;
-        for (p = 0; p < prefer.length; p++) {
-            try { return fonts.getByName(prefer[p]); } catch (eP) {}
-            for (i = 0; i < fonts.length; i++) {
-                try { if (String(fonts[i].family) === prefer[p]) return fonts[i]; } catch (eP2) {}
+        var best = null;
+        if (family.length > 0) {
+            // 首选用户所选字体族: 同族内找粗/斜体，找不到也回退同族常规体。
+            best = pickFontFromList(family, wantBold, wantItalic);
+        } else {
+            // 仅当所选字体不存在时，回退到常见字体。
+            var fallback = [];
+            var prefer = ["Helvetica", "Arial", "MyriadPro-Regular", "SimHei", "MicrosoftYaHei"];
+            for (p = 0; p < prefer.length; p++) {
+                try { pushFontUnique(fallback, fonts.getByName(prefer[p])); } catch (eP) {}
+                for (i = 0; i < fonts.length; i++) {
+                    try { if (String(fonts[i].family || "") === prefer[p]) pushFontUnique(fallback, fonts[i]); } catch (eP2) {}
+                }
             }
+            for (i = 0; i < fonts.length; i++) pushFontUnique(fallback, fonts[i]);
+            best = pickFontFromList(fallback, wantBold, wantItalic);
         }
-        return fonts[0];
+        if (best) fontCache[cacheKey] = best;
+        return best;
     }
 
     // ---------------------------------------------------------------- 绘制
@@ -212,8 +319,12 @@
             var attr = tf.textRange.characterAttributes;
             attr.size = Math.max(0.1, Number(t.size) * Math.min(sx, sy));
             attr.fillColor = fgColor;
-            if (font) {
-                try { attr.textFont = font; } catch (eFont) {}
+            var textFont = font;
+            if (t.bold || t.italic) {
+                textFont = resolveFont(style && style.font ? String(style.font) : "", !!t.bold, !!t.italic) || font;
+            }
+            if (textFont) {
+                try { attr.textFont = textFont; } catch (eFont) {}
             }
             var gap = Number(t.gap) || 0;
             if (gap !== 0) {
@@ -411,9 +522,20 @@
                 var layer = tmp.layers[0];
                 try { layer.name = "条码"; } catch (eLn) {}
 
+                if (style && style.colorMode === "spot") {
+                    copySpotToDoc(prevDoc, tmp, style.spot ? String(style.spot) : "");
+                }
                 var fgColor = makeColor(tmp, style, warnings);
                 var bgColor = makeBackground(style);
                 var font = resolveFont(style.font);
+                var fitMode = custom && custom.enabled && custom.fit ? String(custom.fit) : "fit";
+                var drawLayer = layer;
+                var clipGroup = null;
+                if (custom && custom.enabled && fitMode === "crop") {
+                    clipGroup = layer.groupItems.add();
+                    clipGroup.name = "裁剪组";
+                    drawLayer = clipGroup;
+                }
 
                 var srcW = Math.max(1, Number(j.srcW) || (Number(j.width) || 1));
                 var srcH = Math.max(1, Number(j.srcH) || (Number(j.height) || 1));
@@ -430,8 +552,17 @@
                     var cy = Number(cell.y) || 0;
                     var originX = (fit.dx + cx * fit.sx) * PX_TO_PT;
                     var originY = (dstH - (fit.dy + cy * fit.sy)) * PX_TO_PT;
-                    drawBarcodeInto(tmp, layer, cell.item, originX, originY,
+                    drawBarcodeInto(tmp, drawLayer, cell.item, originX, originY,
                         fit.sx * PX_TO_PT, fit.sy * PX_TO_PT, style, fgColor, bgColor, font);
+                }
+                if (clipGroup) {
+                    try {
+                        var clipPath = clipGroup.pathItems.rectangle(pageH, 0, pageW, pageH);
+                        clipPath.stroked = false;
+                        clipPath.filled = false;
+                        clipPath.clipping = true;
+                        try { clipGroup.clipped = true; } catch (eClipFlag2) {}
+                    } catch (eClipPath) {}
                 }
 
                 if (format === "psd") saveAsPsd(tmp, String(j.path), style);

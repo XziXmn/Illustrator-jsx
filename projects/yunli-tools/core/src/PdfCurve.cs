@@ -182,20 +182,145 @@ namespace YunLi.Core
                 && ObjectId(root as string, out id);
         }
 
+        static Dictionary<string, object> FetchObjectDicts(string qpdf, string path, List<int> ids)
+        {
+            Dictionary<string, object> result = new Dictionary<string, object>();
+            if (ids.Count == 0) return result;
+            StringBuilder args = new StringBuilder("--json --json-key=qpdf --json-stream-data=none");
+            foreach (int id in ids) args.Append(" --json-object=").Append(id).Append(",0");
+            args.Append(" \"").Append(path).Append('"');
+            Dictionary<string, object> doc = Json.Object(Qpdf(qpdf, args.ToString()));
+            object listObj;
+            if (!doc.TryGetValue("qpdf", out listObj)) return result;
+            Dictionary<string, object> objects = ObjectMap(listObj);
+            return objects ?? result;
+        }
+
+        static Dictionary<string, object> ObjectOrStreamDict(object wrapper)
+        {
+            Dictionary<string, object> dict = ObjectValue(wrapper);
+            if (dict != null) return dict;
+            Dictionary<string, object> map = wrapper as Dictionary<string, object>;
+            object streamObj;
+            if (map == null || !map.TryGetValue("stream", out streamObj)) return null;
+            Dictionary<string, object> stream = streamObj as Dictionary<string, object>;
+            object dictObj;
+            if (stream == null || !stream.TryGetValue("dict", out dictObj)) return null;
+            return dictObj as Dictionary<string, object>;
+        }
+
+        // 递归收集 Form XObject 的流 id 与自身资源字典; 结构无法确认时返回 false。
+        static bool CollectFormXObjectIds(string qpdf, string path, List<Dictionary<string, object>> resources,
+            HashSet<int> visited, List<int> formIds, List<Dictionary<string, object>> formResources)
+        {
+            if (resources == null || resources.Count == 0) return true;
+            List<object> xobjectValues = new List<object>();
+            foreach (Dictionary<string, object> resource in resources)
+            {
+                object xobj;
+                if (resource != null && resource.TryGetValue("/XObject", out xobj)) xobjectValues.Add(xobj);
+            }
+            if (xobjectValues.Count == 0) return true;
+            List<Dictionary<string, object>> xobjectDicts = ResolveDicts(qpdf, path, xobjectValues);
+            if (xobjectDicts == null) return false;
+            List<int> refIds = new List<int>();
+            foreach (Dictionary<string, object> dict in xobjectDicts)
+            {
+                foreach (KeyValuePair<string, object> pair in dict)
+                {
+                    int id;
+                    if (ObjectId(pair.Value as string, out id) && !visited.Contains(id) && !refIds.Contains(id)) refIds.Add(id);
+                }
+            }
+            if (refIds.Count == 0) return true;
+
+            Dictionary<string, object> fetched;
+            try { fetched = FetchObjectDicts(qpdf, path, refIds); }
+            catch (Exception) { return false; }
+            Dictionary<int, Dictionary<string, object>> wrappers = new Dictionary<int, Dictionary<string, object>>();
+            foreach (KeyValuePair<string, object> pair in fetched)
+            {
+                int id;
+                string key = pair.Key;
+                if (key.StartsWith("obj:", StringComparison.Ordinal)) key = key.Substring(4);
+                if (ObjectId(key, out id)) wrappers[id] = pair.Value as Dictionary<string, object>;
+            }
+            List<Dictionary<string, object>> nextResources = new List<Dictionary<string, object>>();
+            foreach (int id in refIds)
+            {
+                if (!visited.Add(id)) continue;
+                Dictionary<string, object> wrapper;
+                if (!wrappers.TryGetValue(id, out wrapper) || wrapper == null) return false;
+                Dictionary<string, object> xobj = ObjectOrStreamDict(wrapper);
+                if (xobj == null) return false;
+                object subtypeObj;
+                string subtype = xobj.TryGetValue("/Subtype", out subtypeObj) ? subtypeObj as string : null;
+                if (subtype != "/Form") continue;
+                formIds.Add(id);
+                object formResObj;
+                if (xobj.TryGetValue("/Resources", out formResObj))
+                {
+                    List<object> single = new List<object>();
+                    single.Add(formResObj);
+                    List<Dictionary<string, object>> resolved = ResolveDicts(qpdf, path, single);
+                    if (resolved == null) return false;
+                    foreach (Dictionary<string, object> r in resolved)
+                    {
+                        if (r == null) continue;
+                        formResources.Add(r);
+                        nextResources.Add(r);
+                    }
+                }
+            }
+            if (nextResources.Count > 0)
+                return CollectFormXObjectIds(qpdf, path, nextResources, visited, formIds, formResources);
+            return true;
+        }
+
         // ---- 活字与字形 ----
 
         static bool HasLiveText(string qpdf, string path)
         {
             List<int> contentIds = new List<int>();
+            List<object> resourceValues = new List<object>();
             foreach (Dictionary<string, object> page in Pages(qpdf, path))
             {
                 object contents;
-                if (!page.TryGetValue("contents", out contents) || !(contents is IEnumerable)) continue;
-                foreach (object item in (IEnumerable)contents)
+                if (page.TryGetValue("contents", out contents))
                 {
-                    int id;
-                    if (ObjectId(item as string, out id) && !contentIds.Contains(id)) contentIds.Add(id);
+                    if (contents is string)
+                    {
+                        int singleId;
+                        if (ObjectId((string)contents, out singleId) && !contentIds.Contains(singleId)) contentIds.Add(singleId);
+                    }
+                    else if (contents is IEnumerable)
+                    {
+                        foreach (object item in (IEnumerable)contents)
+                        {
+                            int id;
+                            if (ObjectId(item as string, out id) && !contentIds.Contains(id)) contentIds.Add(id);
+                        }
+                    }
                 }
+            }
+
+            foreach (KeyValuePair<string, object> pair in FetchObjectDicts(qpdf, path, PageIds(qpdf, path)))
+            {
+                Dictionary<string, object> pageDict = ObjectOrStreamDict(pair.Value);
+                object resourceValue;
+                if (pageDict != null && pageDict.TryGetValue("/Resources", out resourceValue)) resourceValues.Add(resourceValue);
+            }
+
+            if (resourceValues.Count > 0)
+            {
+                List<Dictionary<string, object>> pageResources = ResolveDicts(qpdf, path, resourceValues);
+                if (pageResources == null) return true;
+                List<int> formIds = new List<int>();
+                HashSet<int> visitedForms = new HashSet<int>();
+                List<Dictionary<string, object>> formResources = new List<Dictionary<string, object>>();
+                if (!CollectFormXObjectIds(qpdf, path, pageResources, visitedForms, formIds, formResources)) return true;
+                foreach (int fid in formIds)
+                    if (!contentIds.Contains(fid)) contentIds.Add(fid);
             }
 
             for (int start = 0; start < contentIds.Count; start += FetchChunk)
@@ -227,20 +352,25 @@ namespace YunLi.Core
         static bool? HasEmbeddedFont(string qpdf, string path)
         {
             List<object> resourceValues = new List<object>();
-            foreach (KeyValuePair<string, object> pair in FetchObjects(qpdf, path, PageIds(qpdf, path)))
+            foreach (KeyValuePair<string, object> pair in FetchObjectDicts(qpdf, path, PageIds(qpdf, path)))
             {
-                Dictionary<string, object> page = ObjectValue(pair.Value);
+                Dictionary<string, object> page = ObjectOrStreamDict(pair.Value);
                 object resourceValue;
                 if (page != null && page.TryGetValue("/Resources", out resourceValue)) resourceValues.Add(resourceValue);
             }
-            List<Dictionary<string, object>> resources = ResolveDicts(qpdf, path, resourceValues);
-            if (resources == null) return null;
+            List<Dictionary<string, object>> pageResources = ResolveDicts(qpdf, path, resourceValues);
+            if (pageResources == null) return null;
+
+            List<Dictionary<string, object>> resources = new List<Dictionary<string, object>>(pageResources);
+            HashSet<int> visitedForms = new HashSet<int>();
+            List<int> formIds = new List<int>();
+            if (!CollectFormXObjectIds(qpdf, path, pageResources, visitedForms, formIds, resources)) return null;
 
             List<object> fontDictValues = new List<object>();
             foreach (Dictionary<string, object> resource in resources)
             {
                 object fontValue;
-                if (resource.TryGetValue("/Font", out fontValue)) fontDictValues.Add(fontValue);
+                if (resource != null && resource.TryGetValue("/Font", out fontValue)) fontDictValues.Add(fontValue);
             }
             List<Dictionary<string, object>> fontDicts = ResolveDicts(qpdf, path, fontDictValues);
             if (fontDicts == null) return null;
@@ -250,34 +380,102 @@ namespace YunLi.Core
                 foreach (KeyValuePair<string, object> font in fontDict) fontRefs.Add(font.Value);
             List<Dictionary<string, object>> fonts = ResolveDicts(qpdf, path, fontRefs);
             if (fonts == null) return null;
+            if (fonts.Count == 0) return false;
 
-            List<object> descriptorValues = new List<object>();
-            List<object> descendantValues = new List<object>();
             foreach (Dictionary<string, object> font in fonts)
             {
+                object subtypeObj;
+                string subtype = font.TryGetValue("/Subtype", out subtypeObj) ? subtypeObj as string : null;
+                if (subtype == "/Type3") continue;
+
                 object descriptor;
-                if (font.TryGetValue("/FontDescriptor", out descriptor)) descriptorValues.Add(descriptor);
-                object descendants;
-                if (font.TryGetValue("/DescendantFonts", out descendants) && descendants is IEnumerable)
-                    foreach (object item in (IEnumerable)descendants) descendantValues.Add(item);
-            }
-            if (descendantValues.Count > 0)
-            {
-                List<Dictionary<string, object>> descendants = ResolveDicts(qpdf, path, descendantValues);
-                if (descendants == null) return null;
-                foreach (Dictionary<string, object> descendant in descendants)
+                if (font.TryGetValue("/FontDescriptor", out descriptor))
                 {
-                    object descriptor;
-                    if (descendant.TryGetValue("/FontDescriptor", out descriptor)) descriptorValues.Add(descriptor);
+                    List<object> selfDesc = new List<object>();
+                    selfDesc.Add(descriptor);
+                    List<Dictionary<string, object>> descs = ResolveDicts(qpdf, path, selfDesc);
+                    if (descs == null) return null;
+                    bool selfEmbedded = false;
+                    foreach (Dictionary<string, object> d in descs)
+                    {
+                        foreach (KeyValuePair<string, object> entry in d)
+                            if (entry.Key.StartsWith("/FontFile", StringComparison.Ordinal)) { selfEmbedded = true; break; }
+                        if (selfEmbedded) break;
+                    }
+                    if (!selfEmbedded) return false;
+                }
+                else if (subtype != "/Type0" && subtype != "/CIDFontType0" && subtype != "/CIDFontType2")
+                {
+                    // 无 FontDescriptor 的非 Type3 字体无法证明字形已嵌入。
+                    return false;
+                }
+
+                object descendantsObj;
+                if (font.TryGetValue("/DescendantFonts", out descendantsObj))
+                {
+                    List<object> descendantRefs = new List<object>();
+                    if (descendantsObj is string)
+                    {
+                        int arrId;
+                        if (!ObjectId((string)descendantsObj, out arrId)) return null;
+                        object arrVal = null;
+                        try
+                        {
+                            Dictionary<string, object> fetchedArr = FetchObjectDicts(qpdf, path, new List<int> { arrId });
+                            foreach (KeyValuePair<string, object> p in fetchedArr)
+                            {
+                                int pid;
+                                string pk = p.Key.StartsWith("obj:", StringComparison.Ordinal) ? p.Key.Substring(4) : p.Key;
+                                if (ObjectId(pk, out pid) && pid == arrId)
+                                {
+                                    Dictionary<string, object> wrapper = p.Value as Dictionary<string, object>;
+                                    object wrapped = null;
+                                    if (wrapper != null && wrapper.TryGetValue("value", out wrapped)) arrVal = wrapped;
+                                    else arrVal = p.Value;
+                                    break;
+                                }
+                            }
+                        }
+                        catch (Exception) { return null; }
+                        if (arrVal is IEnumerable && !(arrVal is string))
+                        {
+                            foreach (object item in (IEnumerable)arrVal) descendantRefs.Add(item);
+                        }
+                        else return null;
+                    }
+                    else if (descendantsObj is IEnumerable)
+                    {
+                        foreach (object item in (IEnumerable)descendantsObj) descendantRefs.Add(item);
+                    }
+                    else return null;
+
+                    List<Dictionary<string, object>> descendants = ResolveDicts(qpdf, path, descendantRefs);
+                    if (descendants == null) return null;
+                    if (descendants.Count == 0) return false;
+                    foreach (Dictionary<string, object> descendant in descendants)
+                    {
+                        object ddesc;
+                        if (!descendant.TryGetValue("/FontDescriptor", out ddesc)) return false;
+                        List<object> one = new List<object>();
+                        one.Add(ddesc);
+                        List<Dictionary<string, object>> ddescs = ResolveDicts(qpdf, path, one);
+                        if (ddescs == null) return null;
+                        bool embedded = false;
+                        foreach (Dictionary<string, object> dd in ddescs)
+                        {
+                            foreach (KeyValuePair<string, object> entry in dd)
+                                if (entry.Key.StartsWith("/FontFile", StringComparison.Ordinal)) { embedded = true; break; }
+                            if (embedded) break;
+                        }
+                        if (!embedded) return false;
+                    }
+                }
+                else if (subtype == "/Type0")
+                {
+                    return false;
                 }
             }
-
-            List<Dictionary<string, object>> descriptors = ResolveDicts(qpdf, path, descriptorValues);
-            if (descriptors == null) return null;
-            foreach (Dictionary<string, object> descriptor in descriptors)
-                foreach (KeyValuePair<string, object> entry in descriptor)
-                    if (entry.Key.StartsWith("/FontFile", StringComparison.Ordinal)) return true;
-            return false;
+            return true;
         }
 
         // 文本操作符扫描：跳过注释、字面字符串、十六进制字符串和内联图像。
@@ -442,7 +640,7 @@ namespace YunLi.Core
                 refIds.Add(id);
             }
             if (refIds.Count == 0) return dicts;
-            Dictionary<string, object> fetched = FetchObjects(qpdf, path, refIds);
+            Dictionary<string, object> fetched = FetchObjectDicts(qpdf, path, refIds);
             foreach (int id in refIds)
             {
                 Dictionary<string, object> dict = null;
@@ -600,9 +798,11 @@ namespace YunLi.Core
             string path = Path.Combine(folder, name);
             if (!File.Exists(path)) return path;
             string stem = Path.GetFileNameWithoutExtension(name);
+            string ext = Path.GetExtension(name);
+            if (string.IsNullOrEmpty(ext)) ext = ".pdf";
             for (int i = 2; i < 100; i++)
             {
-                path = Path.Combine(folder, stem + "-" + i + ".pdf");
+                path = Path.Combine(folder, stem + "-" + i + ext);
                 if (!File.Exists(path)) return path;
             }
             throw new Exception("输出文件名已用尽。");

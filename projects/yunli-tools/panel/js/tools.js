@@ -430,6 +430,11 @@
       var colorBtn = rows[i].querySelector(".color-toggle");
       var sel = rows[i].querySelector(".board-process");
       var entry = { name: box.getAttribute("data-name"), process: sel ? sel.value : "无" };
+      var idxAttr = rows[i].getAttribute("data-board-index");
+      if (idxAttr !== null && idxAttr !== "") {
+        var idxNum = Number(idxAttr);
+        if (isFinite(idxNum) && idxNum >= 0) entry.index = idxNum;
+      }
       if (colorBtn && colorBtn.getAttribute("data-color") === "gray") gray.push(entry);
       else cmyk.push(entry);
     }

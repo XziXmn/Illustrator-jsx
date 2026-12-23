@@ -41,7 +41,7 @@ function Copy-YunLiFontAssets([string]$webDir, [string]$assetsDir) {
     $html = $html.Replace("<title>字醒</title>", "<title>YunLi 字体</title>")
     $bar = '<body><main id="view-fonts" class="page font-page" aria-labelledby="font-title" hidden><div class="page-scroll"><button id="font-retry" class="link" type="button" hidden>重新加载字体工具</button>'
     $html = $html.Replace("<body><main>", $bar)
-    $html = $html.Replace('<link rel="stylesheet" href="style.css">', '<link rel="stylesheet" href="../style.css?v=28"><link rel="stylesheet" href="style.css?v=28">')
+    $html = $html.Replace('<link rel="stylesheet" href="style.css">', '<link rel="stylesheet" href="../style.css?v=29"><link rel="stylesheet" href="style.css?v=29">')
     # 彻底移除参考页面品牌、授权、旧更新与页脚节点
     $html = [regex]::Replace($html, '<header>.*?</header>', '<header class="page-heading"><h1 id="font-title">字体与文字</h1><p>识别、恢复与批量整理文字。</p></header>', [Text.RegularExpressions.RegexOptions]::Singleline)
     $html = [regex]::Replace($html, '<section id="license"[^>]*>.*?</section>', '', [Text.RegularExpressions.RegexOptions]::Singleline)
@@ -311,9 +311,17 @@ if ($Pack) {
     # 必须是单个参数: csc 会把逗号后的逻辑名拆成源文件
     $resArgs = @("/resource:${assetsZip},YunLi.Payload")
 }
-& $csc /nologo /target:winexe /platform:anycpu /optimize+ `
-    "/out:$exePath" @refArgs @resArgs $srcs
-if ($LASTEXITCODE -ne 0) { throw "csc 失败" }
+try {
+    & $csc /nologo /target:winexe /platform:anycpu /optimize+ `
+        "/out:$exePath" @refArgs @resArgs $srcs
+    if ($LASTEXITCODE -ne 0) { throw "csc 失败" }
+} finally {
+    if ($Pack) {
+        if ($hotStage -and (Test-Path $hotStage)) { Remove-Item $hotStage -Recurse -Force -ErrorAction SilentlyContinue }
+        if ($stage -and (Test-Path $stage)) { Remove-Item $stage -Recurse -Force -ErrorAction SilentlyContinue }
+        if ($assetsZip -and (Test-Path $assetsZip)) { Remove-Item $assetsZip -Force -ErrorAction SilentlyContinue }
+    }
+}
 
 # 非发布: 平铺运行布局(exe 旁放 DLL 与 assets)
 if (-not $Pack) {

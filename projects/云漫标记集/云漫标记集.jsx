@@ -1265,7 +1265,7 @@ if (myReturn == true && documentContextReady) {
         doc.activeLayer = markLayer;
         processColors = doc.swatches[1].color;
 
-        if (targets.length >= 50) {
+        if (!runningInYunLi && targets.length >= 50) {
             alert("注意:页面数量超过 50 时需要较多的内存与较长的运行时间，请耐心等候。\n当出现 \"PARM\"错误时，请关掉一些不用的软件以释放可用内存！", "提示");
         }
         for (var j = 0; j < targets.length; j++) {

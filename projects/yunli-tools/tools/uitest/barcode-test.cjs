@@ -124,11 +124,12 @@ function readSymbologies() {
 function code128RawText(subset, text) {
   const pad3 = (v) => (v < 10 ? "00" : v < 100 ? "0" : "") + v;
   const s = String(text);
+  if (s === "") throw new Error("请输入条码内容。");
   if (subset === "A") {
     let out = "^103";
     for (let i = 0; i < s.length; i++) {
       const code = s.charCodeAt(i);
-      if (code > 95 && code !== 127) throw new Error("Code128A 只支持大写字母、数字与控制符。");
+      if (code > 95) throw new Error("Code128A 只支持大写字母、数字与控制符。");
       out += "^" + pad3(code >= 32 ? code - 32 : code + 64);
     }
     return out;
@@ -215,6 +216,37 @@ function testEncoding() {
   try { code128RawText("A", "abc"); } catch (e) { aErr = e.message; }
   check("CODE128C 拒绝奇数位数字", /偶数位数字/.test(cErr), cErr);
   check("CODE128A 拒绝小写字母", /大写字母/.test(aErr), aErr);
+
+  // 回归：CODE128A 拒绝 DEL(127)；CODE128B 允许 ^；CODE39EXT/CODE93EXT 展示明文无插空格
+  let delErr = "";
+  try { code128RawText("A", "\x7F"); } catch (e) { delErr = e.message; }
+  check("CODE128A 拒绝 ASCII 127", /大写字母/.test(delErr), delErr);
+  let caretOk = true;
+  try { code128RawText("B", "A^B"); } catch (e) { caretOk = false; }
+  check("CODE128B 允许 ^ 字符", caretOk);
+
+  const bcSource = fs.readFileSync(PANEL_JS, "utf8");
+  const extractFn = (name, nextName) => {
+    const start = bcSource.indexOf("function " + name + "(");
+    const end = bcSource.indexOf("function " + nextName + "(", start);
+    if (start < 0 || end < 0) return null;
+    return bcSource.slice(start, end).trim();
+  };
+  const readFnSrc = extractFn("readDisplayText", "encodeSymbol");
+  const readFn = readFnSrc ? new Function("bwip", "encodeOptions", "return (" + readFnSrc + ");")(bwip, (def, t) => ({ bcid: def.bcid, text: String(t) })) : null;
+  const def39ext = list.find(d => d.bcid === "code39ext");
+  const def93ext = list.find(d => d.bcid === "code93ext");
+  check("CODE39EXT 展示文本无插空格", !!readFn && readFn(def39ext, "Code39 Ext!") === "Code39 Ext!",
+    readFn ? readFn(def39ext, "Code39 Ext!") : "missing");
+  check("CODE93EXT 展示文本无插空格", !!readFn && readFn(def93ext, "Code93 Ext!") === "Code93 Ext!",
+    readFn ? readFn(def93ext, "Code93 Ext!") : "missing");
+  const extraFnSrc = extractFn("extraTextFor", "activeExtras");
+  const extraFn = extraFnSrc ? new Function("state", "return (" + extraFnSrc + ");")({ table: null, tableStartRow: 0 }) : null;
+  check("自增序号从 0 开始", !!extraFn && extraFn({ mode: "seq", start: 0, pad: 3, prefix: "#" }, 0) === "#000" && extraFn({ mode: "seq", start: 0, pad: 3, prefix: "#" }, 1) === "#001",
+    extraFn ? extraFn({ mode: "seq", start: 0, pad: 3, prefix: "#" }, 0) : "missing");
+  const tableFn = extraFnSrc ? new Function("state", "return (" + extraFnSrc + ");")({ table: { rows: [["r0"], ["r1"], ["r2"]] }, tableStartRow: 1 }) : null;
+  check("表格列附加文字按起始行偏移", !!tableFn && tableFn({ mode: "table", col: 0 }, 0) === "r1" && tableFn({ mode: "table", col: 0 }, 1) === "r2",
+    tableFn ? tableFn({ mode: "table", col: 0 }, 0) : "missing");
 }
 
 // ---------------------------------------------------------------- 2. 宿主层：模拟 Illustrator DOM
@@ -234,11 +266,13 @@ function makeAiMock(options) {
     closed: [], activeSet: [], created: 0,
     groups: [], rects: 0, compounds: 0, compoundSubPaths: 0, plainPaths: 0,
     frames: 0, outlines: 0, saved: [], exported: [], rotated: 0, translated: 0,
-    framePositions: []
+    framePositions: [], frameObjs: [], pathObjs: []
   };
 
   function makePath() {
-    return { closed: false, stroked: true, filled: true, fillColor: null, points: null, setEntirePath(pts) { this.points = pts; } };
+    const p = { closed: false, stroked: true, filled: true, fillColor: null, points: null, setEntirePath(pts) { this.points = pts; } };
+    log.pathObjs.push(p);
+    return p;
   }
 
   function makeTextFrame(anchor) {
@@ -254,6 +288,7 @@ function makeAiMock(options) {
       translate() { log.translated++; },
       createOutline() { log.outlines++; return makeGroup("outline"); }
     };
+    log.frameObjs.push(frame);
     Object.defineProperty(frame, "position", {
       configurable: true,
       get: function () { return pos; },
@@ -293,7 +328,9 @@ function makeAiMock(options) {
         }
       },
       compoundPathItems: { add() { return makeCompound(); } },
-      textFrames: frames
+      textFrames: frames,
+      clipped: false,
+      groupItems: { add() { return makeGroup(); } }
     };
     guardReadOnly(group, "stroked", "GroupItem");
     guardReadOnly(group, "filled", "GroupItem");
@@ -320,13 +357,21 @@ function makeAiMock(options) {
     };
   }
 
-  function makeDoc(name) {
+  function makeDoc(name, fresh) {
     const layer = makeLayer("图层 1");
+    const spots = fresh ? [] : (opts.spots || []).slice();
+    if (!spots.add) {
+      spots.add = function () {
+        const s = { name: "", colorType: "SPOT", color: null, tint: 100 };
+        spots.push(s);
+        return s;
+      };
+    }
     return {
       name: name || "未命名-1",
       layers: [layer],
       activeLayer: layer,
-      spots: opts.spots || [],
+      spots: spots,
       swatches: [],
       selection: opts.selection || [],
       artboards: {
@@ -346,15 +391,17 @@ function makeAiMock(options) {
     documents: {
       length: docs.length,
       get 0() { return docs[0]; },
-      add(space, width, height) { log.created++; const d = makeDoc("临时-" + log.created); d.width = width; d.height = height; docs.push(d); return d; }
+      add(space, width, height) { log.created++; const d = makeDoc("临时-" + log.created, true); d.width = width; d.height = height; docs.push(d); return d; }
     },
     get activeDocument() { return docs[docs.length - 1]; },
     set activeDocument(v) { log.activeSet.push(v && v.name); },
     textFonts: {
-      length: 3,
-      0: { name: "Helvetica", family: "Helvetica" },
-      1: { name: "SimHei", family: "黑体" },
-      2: { name: "MicrosoftYaHei", family: "微软雅黑" },
+      length: 5,
+      0: { name: "Helvetica", family: "Helvetica", style: "Regular" },
+      1: { name: "SimHei", family: "黑体", style: "Regular" },
+      2: { name: "MicrosoftYaHei", family: "微软雅黑", style: "Regular" },
+      3: { name: "Helvetica-Bold", family: "Helvetica", style: "Bold" },
+      4: { name: "Helvetica-Italic", family: "Helvetica", style: "Italic" },
       getByName(n) {
         for (let i = 0; i < this.length; i++) if (this[i].name === n || this[i].family === n) return this[i];
         throw new Error("字体不存在: " + n);
@@ -587,6 +634,85 @@ function testHost() {
     const out = runHostJob({ items: [tinyItem(0)] }, "unknown", mock);
     check("未知 mode 报错", !!out.error && /不支持/.test(out.error.message), out.error && out.error.message);
   }
+
+  // ⑬ K100 背景色应为 CMYK 白，不泄漏自定义背景色
+  {
+    const mock = makeAiMock();
+    const out = runHostJob({
+      items: [tinyItem(0)], target: "artboard", cols: 1, gapX: 0, gapY: 0,
+      style: { colorMode: "k100", bg: "#ff0000", bgTrans: false, font: "Helvetica" }
+    }, "runAi", mock);
+    check("runAi k100 背景不报错", !out.error, out.error && out.error.message);
+    const bgFill = mock.log.pathObjs[0] && mock.log.pathObjs[0].fillColor;
+    check("runAi k100 背景为 CMYK 白",
+      !!bgFill && bgFill.cyan === 0 && bgFill.magenta === 0 && bgFill.yellow === 0 && bgFill.black === 0 && bgFill.red === undefined,
+      JSON.stringify(bgFill));
+  }
+
+  // ⑭ exportAiPsd 专色：复制源文档专色到临时文档
+  {
+    const mock = makeAiMock({
+      spots: [{ name: "烫金", colorType: "SPOT", color: { typename: "CMYKColor", cyan: 0, magenta: 20, yellow: 80, black: 0 }, tint: 100 }]
+    });
+    const out = runHostJob({
+      format: "ai",
+      style: { colorMode: "spot", spot: "烫金", bgTrans: true, font: "Helvetica" },
+      jobs: [{ path: "C:\\out\\spot.ai", width: 120, height: 60, srcW: 120, srcH: 60, cells: [{ item: tinyItem(0), x: 0, y: 0 }] }]
+    }, "exportAiPsd", mock);
+    check("exportAiPsd 专色复制无异常", !out.error, out.error && out.error.message);
+    check("exportAiPsd 专色复制无警告", out.result && out.result.warnings.length === 0,
+      out.result ? JSON.stringify(out.result.warnings) : "no result");
+    const tmpDoc = mock.docs[1];
+    const copied = tmpDoc && tmpDoc.spots ? tmpDoc.spots.filter(s => s.name === "烫金")[0] : null;
+    check("exportAiPsd 专色复制到临时文档",
+      !!copied && copied.colorType === "SPOT" && copied.color && copied.color.magenta === 20 && copied.color.yellow === 80,
+      copied ? JSON.stringify(copied) : "missing");
+    const usedSpot = mock.log.pathObjs.some(p => p.fillColor && p.fillColor.spot === copied);
+    check("exportAiPsd 条码使用复制的专色", usedSpot);
+  }
+
+  // ⑮ exportAiPsd crop：建裁剪组 + clipping 路径
+  {
+    const mock = makeAiMock();
+    const out = runHostJob({
+      format: "ai",
+      style: { colorMode: "k100", font: "Helvetica" },
+      customSize: { enabled: true, width: 60, height: 40, unit: "mm", fit: "crop" },
+      jobs: [{ path: "C:\\out\\crop.ai", width: 200, height: 120, srcW: 120, srcH: 60, cells: [{ item: tinyItem(0), x: 0, y: 0 }] }]
+    }, "exportAiPsd", mock);
+    check("exportAiPsd crop 无异常", !out.error, out.error && out.error.message);
+    const clipGroup = mock.log.groups.filter(g => g.name === "裁剪组")[0];
+    check("exportAiPsd crop 创建裁剪组并标记 clipped", !!clipGroup && clipGroup.clipped === true);
+    const clipPath = mock.log.pathObjs.filter(p => p.clipping === true)[0];
+    check("exportAiPsd crop 裁剪路径为无填无描矩形",
+      !!clipPath && clipPath.filled === false && clipPath.stroked === false && clipPath.width > 0 && clipPath.height > 0,
+      JSON.stringify(clipPath && { filled: clipPath.filled, stroked: clipPath.stroked, width: clipPath.width, height: clipPath.height }));
+  }
+
+  // ⑯ 粗体/斜体匹配与同族回退（不跨字体族）
+  {
+    const mock = makeAiMock();
+    const item = tinyItem(0);
+    item.texts[0].bold = true;
+    const out = runHostJob({
+      items: [item], target: "artboard", cols: 1, gapX: 0, gapY: 0,
+      style: { colorMode: "k100", font: "Helvetica" }
+    }, "runAi", mock);
+    check("runAi 粗体文字无异常", !out.error, out.error && out.error.message);
+    const tf = mock.log.frameObjs[0] && mock.log.frameObjs[0].textRange.characterAttributes.textFont;
+    check("runAi 粗体匹配同族 Bold 字体", !!tf && tf.name === "Helvetica-Bold", tf && tf.name);
+
+    const mock2 = makeAiMock();
+    const item2 = tinyItem(0);
+    item2.texts[0].bold = true;
+    const out2 = runHostJob({
+      items: [item2], target: "artboard", cols: 1, gapX: 0, gapY: 0,
+      style: { colorMode: "k100", font: "SimHei" }
+    }, "runAi", mock2);
+    check("runAi 缺粗体文字无异常", !out2.error, out2.error && out2.error.message);
+    const tf2 = mock2.log.frameObjs[0] && mock2.log.frameObjs[0].textRange.characterAttributes.textFont;
+    check("runAi 缺粗体时回退同族常规字体", !!tf2 && tf2.name === "SimHei", tf2 && tf2.name);
+  }
 }
 
 // ---------------------------------------------------------------- 3. 核心层：反射调用
@@ -630,7 +756,12 @@ function buildPsScript(outDir) {
     { fmt: "pdf", mode: "single", custom: false, fit: "fit", bgTrans: false, font: "Arial", extra: "" },
     { fmt: "pdf", mode: "onepage", custom: false, fit: "fit", bgTrans: false, font: "Arial", extra: "" },
     { fmt: "pdf", mode: "layout", custom: true, fit: "fit", bgTrans: false, font: "SimHei", extra: "白墨工艺" },
-    { fmt: "xlsx", mode: "layout", custom: false, fit: "fit", bgTrans: false, font: "Arial", extra: "" }
+    { fmt: "xlsx", mode: "layout", custom: false, fit: "fit", bgTrans: false, font: "Arial", extra: "" },
+    { fmt: "svg", mode: "layout", custom: true, fit: "crop", bgTrans: false, font: "SimHei", extra: "" },
+    { fmt: "svg", mode: "layout", custom: true, fit: "stretch", bgTrans: false, font: "Arial", extra: "" },
+    { fmt: "pdf", mode: "layout", custom: true, fit: "crop", bgTrans: false, font: "Arial", extra: "" },
+    { fmt: "png", mode: "layout", custom: false, fit: "fit", bgTrans: false, font: "Arial", extra: "", gap: 2.0 },
+    { fmt: "pdf", mode: "layout", custom: false, fit: "fit", bgTrans: false, font: "Arial", extra: "", gap: 2.0 }
   ];
 
   const L = [];
@@ -651,7 +782,9 @@ function buildPsScript(outDir) {
   L.push("");
 
   cases.forEach((c, i) => {
-    const json = JSON.stringify(corePayload(outDir, c.fmt, c.mode, c.custom, c.fit, c.bgTrans, c.font, c.extra));
+    const payload = corePayload(outDir, c.fmt, c.mode, c.custom, c.fit, c.bgTrans, c.font, c.extra);
+    if (c.gap) { payload.items[0].texts[0].gap = c.gap; payload.items[0].texts[0].text = "THIS IS CODE 39"; }
+    const json = JSON.stringify(payload);
     L.push("$p" + i + " = To-BcPayload " + psQuote(json));
     L.push("$r" + i + " = $export.Invoke($null, @($p" + i + "))");
     L.push("Write-Output ('CASE " + i + " ' + $r" + i + "['count'] + ' ' + $r" + i + "['files'][0]['path'])");
@@ -687,11 +820,11 @@ function buildPsScript(outDir) {
   L.push("Add-Type -AssemblyName System.Drawing");
   L.push("function Test-Ink([string]$png) { $b = New-Object System.Drawing.Bitmap($png); $ink = 0; $stepX = [Math]::Max(1, [int]($b.Width / 200)); $stepY = [Math]::Max(1, [int]($b.Height / 200)); for ($y = 0; $y -lt $b.Height; $y += $stepY) { for ($x = 0; $x -lt $b.Width; $x += $stepX) { $c = $b.GetPixel($x, $y); if ($c.A -ge 128 -and ($c.R -lt 200 -or $c.G -lt 200 -or $c.B -lt 200)) { $ink++ } } }; $b.Dispose(); return $ink }");
   // 索引 0 是 SVG, 不是位图; 位图从 1 开始。
-  [1, 2, 3, 4, 5].forEach((idx) => {
+  [1, 2, 3, 4, 5, 13].forEach((idx) => {
     L.push("Write-Output ('INK " + idx + " ' + (Test-Ink $r" + idx + "['files'][0]['path']))");
   });
   L.push("$qpdf = " + psQuote(path.join(ROOT, "dist", "payload", "assets", "tools", "qpdf", "qpdf.exe")));
-  [6, 7, 8].forEach((idx) => {
+  [6, 7, 8, 12, 14].forEach((idx) => {
     L.push("if (Test-Path -LiteralPath $qpdf) { & $qpdf --check $r" + idx + "['files'][0]['path'] *> $null; Write-Output ('QPDF " + idx + " ' + $LASTEXITCODE) } else { Write-Output ('QPDF " + idx + " SKIP') }");
   });
 
@@ -734,7 +867,12 @@ function testCore() {
     { ext: "pdf", head: "%PDF-1.4", label: "pdf/single" },
     { ext: "pdf", head: "%PDF-1.4", label: "pdf/onepage" },
     { ext: "pdf", head: "%PDF-1.4", label: "pdf/layout+中文" },
-    { ext: "xlsx", head: "PK", label: "xlsx" }
+    { ext: "xlsx", head: "PK", label: "xlsx" },
+    { ext: "svg", head: "<?xml", label: "svg/layout/crop" },
+    { ext: "svg", head: "<?xml", label: "svg/layout/stretch" },
+    { ext: "pdf", head: "%PDF-1.4", label: "pdf/layout/crop" },
+    { ext: "png", head: "89504e47", label: "png/layout/gap", colorType: 2 },
+    { ext: "pdf", head: "%PDF-1.4", label: "pdf/layout/gap" }
   ];
 
   expected.forEach((exp, key) => {
@@ -761,7 +899,7 @@ function testCore() {
       const w = buf.readUInt32BE(16), h = buf.readUInt32BE(20);
       const colorType = buf[25];
       check("核心 " + exp.label + " 色彩类型 " + exp.colorType, colorType === exp.colorType, "实际 " + colorType);
-      if (key >= 2) {
+      if (key === 2 || key === 3 || key === 4) {
         // 40mm x 25mm @300dpi => 472 x 295 (±2)
         check("核心 " + exp.label + " 宽度 472px", Math.abs(w - 472) <= 2, "实际 " + w + "x" + h);
         check("核心 " + exp.label + " 高度 295px", Math.abs(h - 295) <= 2, "实际 " + w + "x" + h);
@@ -790,6 +928,31 @@ function testCore() {
     if (exp.ext === "xlsx") {
       check("核心 xlsx 体积合理", buf.length > 1000, buf.length + " 字节");
     }
+    if (key === 10) {
+      const text = buf.toString("utf8");
+      check("核心 svg/layout/crop 含 clipPath", /<clipPath id="bc-clip">/.test(text) && /clip-path="url\(#bc-clip\)"/.test(text));
+      check("核心 svg/layout/crop 含 font-family", /font-family="SimHei"/.test(text));
+    }
+    if (key === 11) {
+      const text = buf.toString("utf8");
+      check("核心 svg/layout/stretch 几何缩放", /scale\(/.test(text));
+      check("核心 svg/layout/stretch 文字不缩放", !/<text[^>]*font-size="12"/.test(text), "文字 font-size 被拉伸或未缩放");
+      check("核心 svg/layout/stretch 含 font-family", /font-family="Arial"/.test(text));
+    }
+    if (key === 12) {
+      const text = buf.toString("latin1");
+      check("核心 pdf/layout/crop 含裁剪路径", /0 0 [\d.]+ [\d.]+ re W n/.test(text), "未找到 re W n");
+      check("核心 pdf/layout/crop k100 白底", /0 0 0 0 k\r?\n0 0 [\d.]+ [\d.]+ re f/.test(text), "白底应为纯 CMYK");
+    }
+    if (key === 13) {
+      const w = buf.readUInt32BE(16), h = buf.readUInt32BE(20);
+      check("核心 png/layout/gap 尺寸合理", w > 100 && h > 0, w + "x" + h);
+    }
+    if (key === 14) {
+      const text = buf.toString("latin1");
+      check("核心 pdf/layout/gap k100 白底", /0 0 0 0 k\r?\n0 0 [\d.]+ [\d.]+ re f/.test(text));
+      check("核心 pdf/layout/gap 含文字曲线", /(^|\n)f\*\r?\n/.test(text));
+    }
   });
 
   const prep = lines.filter((l) => l.startsWith("PREP "))[0];
@@ -815,7 +978,7 @@ function testCore() {
     const m = /^INK (\d+) (\d+)$/.exec(line.trim());
     if (m) ink[Number(m[1])] = Number(m[2]);
   });
-  [[1, "png/single"], [2, "png/layout/fit+透明"], [3, "png/layout/stretch"], [4, "png/layout/crop"], [5, "jpg/single"]].forEach((pair) => {
+  [[1, "png/single"], [2, "png/layout/fit+透明"], [3, "png/layout/stretch"], [4, "png/layout/crop"], [5, "jpg/single"], [13, "png/layout/gap"]].forEach((pair) => {
     const id = pair[0];
     check("核心 " + pair[1] + " 有实际着墨像素", ink[id] !== undefined && ink[id] > 50, "ink=" + ink[id]);
   });
@@ -824,11 +987,134 @@ function testCore() {
     const m = /^QPDF (\d+) (\S+)$/.exec(line.trim());
     if (m) qpdf[Number(m[1])] = m[2];
   });
-  [6, 7, 8].forEach((id) => {
+  [6, 7, 8, 12, 14].forEach((id) => {
     const code = qpdf[id];
     if (code === "SKIP") return;
     check("核心 pdf case" + id + " 通过 qpdf --check", code === "0", "exit=" + code);
   });
+
+  // ---------------------------------------------------------------- 附加：格式化、字距空格、XLSX 富文本、PDF 结构分析
+  const pdfDir = path.join(outDir, "pdf-curve");
+  fs.mkdirSync(pdfDir, { recursive: true });
+  const buildRawPdf = (objs) => {
+    let pdf = "%PDF-1.4\n";
+    const offsets = [0];
+    objs.forEach((body, i) => {
+      offsets.push(Buffer.byteLength(pdf, "latin1"));
+      pdf += (i + 1) + " 0 obj\n" + body + "\nendobj\n";
+    });
+    const xref = Buffer.byteLength(pdf, "latin1");
+    pdf += "xref\n0 " + (objs.length + 1) + "\n0000000000 65535 f \n";
+    for (let i = 1; i <= objs.length; i++) pdf += String(offsets[i]).padStart(10, "0") + " 00000 n \n";
+    pdf += "trailer\n<< /Size " + (objs.length + 1) + " /Root 1 0 R >>\nstartxref\n" + xref + "\n%%EOF\n";
+    return Buffer.from(pdf, "latin1");
+  };
+  const streamObj = (dict, data) => "<< " + dict + " /Length " + Buffer.byteLength(data, "latin1") + " >>\nstream\n" + data + "\nendstream";
+  const formTextPdf = path.join(pdfDir, "form-text.pdf");
+  fs.writeFileSync(formTextPdf, buildRawPdf([
+    "<< /Type /Catalog /Pages 2 0 R >>",
+    "<< /Type /Pages /Kids [3 0 R] /Count 1 >>",
+    "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 200 100] /Resources << /XObject << /Fm1 4 0 R >> >> /Contents 5 0 R >>",
+    streamObj("/Type /XObject /Subtype /Form /BBox [0 0 50 50] /Resources << /Font << /F1 6 0 R >> >>", "BT /F1 12 Tf (Hi) Tj ET"),
+    streamObj("", "q /Fm1 Do Q"),
+    "<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>"
+  ]));
+  const imageOnlyPdf = path.join(pdfDir, "image-only.pdf");
+  fs.writeFileSync(imageOnlyPdf, buildRawPdf([
+    "<< /Type /Catalog /Pages 2 0 R >>",
+    "<< /Type /Pages /Kids [3 0 R] /Count 1 >>",
+    "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 200 100] /Resources << /XObject << /Im1 4 0 R >> >> /Contents 5 0 R >>",
+    streamObj("/Type /XObject /Subtype /Image /Width 1 /Height 1 /ColorSpace /DeviceGray /BitsPerComponent 8", "\x00"),
+    streamObj("", "q 10 0 0 10 0 0 cm /Im1 Do Q")
+  ]));
+  const makeFontsPdf = (f2Embedded) => buildRawPdf([
+    "<< /Type /Catalog /Pages 2 0 R >>",
+    "<< /Type /Pages /Kids [3 0 R] /Count 1 >>",
+    "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 200 100] /Resources << /Font << /F1 5 0 R /F2 6 0 R >> >> /Contents 4 0 R >>",
+    streamObj("", "BT /F1 12 Tf (A) Tj ET"),
+    "<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica /FontDescriptor 7 0 R >>",
+    "<< /Type /Font /Subtype /Type1 /BaseFont /Courier /FontDescriptor 8 0 R >>",
+    "<< /Type /FontDescriptor /FontName /Helvetica /FontFile2 9 0 R >>",
+    f2Embedded ? "<< /Type /FontDescriptor /FontName /Courier /FontFile2 9 0 R >>" : "<< /Type /FontDescriptor /FontName /Courier >>",
+    streamObj("", "\x00")
+  ]);
+  const fontsMissingPdf = path.join(pdfDir, "fonts-missing.pdf");
+  const fontsAllPdf = path.join(pdfDir, "fonts-all.pdf");
+  fs.writeFileSync(fontsMissingPdf, makeFontsPdf(false));
+  fs.writeFileSync(fontsAllPdf, makeFontsPdf(true));
+
+  const extraPs = [];
+  extraPs.push("[Console]::OutputEncoding = [Text.Encoding]::UTF8");
+  extraPs.push("$ErrorActionPreference='Stop'");
+  extraPs.push("Add-Type -AssemblyName System.Drawing");
+  extraPs.push("Add-Type -AssemblyName System.IO.Compression");
+  extraPs.push("Add-Type -AssemblyName System.IO.Compression.FileSystem");
+  extraPs.push("$asm = [Reflection.Assembly]::LoadFrom(" + psQuote(CORE_EXE) + ")");
+  extraPs.push("$type = $asm.GetType('YunLi.Core.BarcodeEngine')");
+  extraPs.push("$fmt = $type.GetMethod('FormatFileName')");
+  extraPs.push("$sz = New-Object System.Drawing.Size(189, 94)");
+  extraPs.push("$sname = $fmt.Invoke($null, @('{data}-{size}', 'CODE128', 'ABC', 1, 1, 1, $sz, 'svg'))");
+  extraPs.push("Write-Output ('SIZE ' + $sname)");
+  extraPs.push("$measure = $type.GetMethod('MeasureTextLine', [Reflection.BindingFlags]'NonPublic,Static')");
+  extraPs.push("$bmp = New-Object System.Drawing.Bitmap(1, 1)");
+  extraPs.push("$g = [System.Drawing.Graphics]::FromImage($bmp)");
+  extraPs.push("$ff = New-Object System.Drawing.FontFamily('Arial')");
+  extraPs.push("$font = New-Object System.Drawing.Font($ff, [single]12, [System.Drawing.FontStyle]::Regular, [System.Drawing.GraphicsUnit]::Pixel)");
+  extraPs.push("$w0 = [double]$measure.Invoke($null, @($g.PSObject.BaseObject, 'AB', $font.PSObject.BaseObject, [single]0.0))");
+  extraPs.push("$w1 = [double]$measure.Invoke($null, @($g.PSObject.BaseObject, 'A B', $font.PSObject.BaseObject, [single]0.0))");
+  extraPs.push("$w2 = [double]$measure.Invoke($null, @($g.PSObject.BaseObject, 'AB', $font.PSObject.BaseObject, [single]2.0))");
+  extraPs.push("$w3 = [double]$measure.Invoke($null, @($g.PSObject.BaseObject, 'A B', $font.PSObject.BaseObject, [single]2.0))");
+  extraPs.push("Write-Output ('MEASURE ' + $w0 + ' ' + $w1 + ' ' + $w2 + ' ' + $w3)");
+  extraPs.push("$font.Dispose(); $ff.Dispose(); $g.Dispose(); $bmp.Dispose()");
+  extraPs.push("$rxlsx = Join-Path " + psQuote(outDir) + " 'richtext.xlsx'");
+  extraPs.push("if (Test-Path -LiteralPath $rxlsx) { Remove-Item -LiteralPath $rxlsx -Force }");
+  extraPs.push("$zip = [System.IO.Compression.ZipFile]::Open($rxlsx, [System.IO.Compression.ZipArchiveMode]::Create)");
+  extraPs.push("function Add-ZipText($name, $text) { $entry = $zip.CreateEntry($name); $st = $entry.Open(); $bytes = [Text.Encoding]::UTF8.GetBytes($text); $st.Write($bytes, 0, $bytes.Length); $st.Close() }");
+  extraPs.push(`Add-ZipText 'xl/workbook.xml' '<?xml version="1.0"?><workbook xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main" xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships"><sheets><sheet name="Sheet1" sheetId="1" r:id="rId1"/></sheets></workbook>'`);
+  extraPs.push(`Add-ZipText 'xl/_rels/workbook.xml.rels' '<?xml version="1.0"?><Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/worksheet" Target="worksheets/sheet1.xml"/></Relationships>'`);
+  extraPs.push(`Add-ZipText 'xl/sharedStrings.xml' '<?xml version="1.0"?><sst xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main"></sst>'`);
+  extraPs.push(`Add-ZipText 'xl/worksheets/sheet1.xml' '<?xml version="1.0"?><worksheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main"><sheetData><row r="1"><c r="A1" t="inlineStr"><is><t>H1</t></is></c><c r="B1" t="inlineStr"><is><t>H2</t></is></c></row><row r="2"><c r="A2" t="inlineStr"><is><r><t>AB</t></r><r><t>CD</t></r></is></c><c r="B2"><v>123</v></c></row></sheetData></worksheet>'`);
+  extraPs.push("$zip.Dispose()");
+  extraPs.push("$readTable = $type.GetMethod('ReadTable')");
+  extraPs.push("$rt = $readTable.Invoke($null, @([string]$rxlsx))");
+  extraPs.push("$rtSheet = $rt['sheets'][0]");
+  extraPs.push("Write-Output ('RICHTEXT ' + $rtSheet['rows'][0][0] + ' ' + $rtSheet['rows'][0][1])");
+  extraPs.push("$qpdfExe = " + psQuote(path.join(ROOT, "core", "tools", "qpdf", "qpdf.exe")));
+  extraPs.push("$pdfType = $asm.GetType('YunLi.Core.PdfCurve')");
+  extraPs.push("$live = $pdfType.GetMethod('HasLiveText', [Reflection.BindingFlags]'NonPublic,Static')");
+  extraPs.push("$emb = $pdfType.GetMethod('HasEmbeddedFont', [Reflection.BindingFlags]'NonPublic,Static')");
+  extraPs.push("$uniq = $pdfType.GetMethod('UniqueOutput', [Reflection.BindingFlags]'NonPublic,Static')");
+  extraPs.push("Write-Output ('PDF_LIVE_FORM ' + $live.Invoke($null, @($qpdfExe, " + psQuote(formTextPdf) + ")))");
+  extraPs.push("Write-Output ('PDF_LIVE_IMAGE ' + $live.Invoke($null, @($qpdfExe, " + psQuote(imageOnlyPdf) + ")))");
+  extraPs.push("Write-Output ('PDF_EMB_MISSING ' + $emb.Invoke($null, @($qpdfExe, " + psQuote(fontsMissingPdf) + ")))");
+  extraPs.push("Write-Output ('PDF_EMB_ALL ' + $emb.Invoke($null, @($qpdfExe, " + psQuote(fontsAllPdf) + ")))");
+  extraPs.push("$uniqFile = Join-Path " + psQuote(outDir) + " 'u-out.ai'");
+  extraPs.push("[IO.File]::WriteAllText($uniqFile, 'x')");
+  extraPs.push("$u2 = $uniq.Invoke($null, @([string]" + psQuote(outDir) + ", 'u-out.ai'))");
+  extraPs.push("Write-Output ('UNIQUE ' + [IO.Path]::GetFileName($u2))");
+  const extraPsPath = path.join(outDir, "extra.ps1");
+  fs.writeFileSync(extraPsPath, "\uFEFF" + extraPs.join("\r\n"), "utf8");
+  let extraOutput = "";
+  try {
+    extraOutput = execFileSync("powershell", ["-NoProfile", "-ExecutionPolicy", "Bypass", "-File", extraPsPath],
+      { encoding: "utf8", maxBuffer: 4 * 1024 * 1024 });
+    check("核心附加反射测试执行", true);
+  } catch (e) {
+    check("核心附加反射测试执行", false, ((e.stdout || "") + (e.stderr || "")).slice(0, 800));
+  }
+  if (extraOutput) {
+    const exLines = extraOutput.split(/\r?\n/).filter((l) => l.trim().length > 0);
+    const byPrefix = (p) => { const l = exLines.find((x) => x.trim().startsWith(p + " ")); return l ? l.trim().slice(p.length + 1) : ""; };
+    check("核心 FormatFileName {size} 输出毫米", byPrefix("SIZE") === "ABC-50x25mm", byPrefix("SIZE"));
+    const mp = byPrefix("MEASURE").split(/\s+/).map(Number);
+    check("核心 MeasureTextLine 空格与字距生效", mp.length === 4 && mp[1] > mp[0] + 0.5 && mp[2] > mp[0] + 1.5 && mp[3] > mp[1] + 3.5, mp.join(","));
+    check("核心 XLSX 富文本内联串拼接", byPrefix("RICHTEXT") === "ABCD 123", byPrefix("RICHTEXT"));
+    check("核心 PdfCurve Form XObject 活字检出", byPrefix("PDF_LIVE_FORM") === "True", byPrefix("PDF_LIVE_FORM"));
+    check("核心 PdfCurve Image XObject 不误判活字", byPrefix("PDF_LIVE_IMAGE") === "False", byPrefix("PDF_LIVE_IMAGE"));
+    check("核心 PdfCurve 任一字体未嵌入返回 False", byPrefix("PDF_EMB_MISSING") === "False", byPrefix("PDF_EMB_MISSING"));
+    check("核心 PdfCurve 全部字体嵌入返回 True", byPrefix("PDF_EMB_ALL") === "True", byPrefix("PDF_EMB_ALL"));
+    check("核心 PdfCurve UniqueOutput 保留 .ai 扩展名", byPrefix("UNIQUE") === "u-out-2.ai", byPrefix("UNIQUE"));
+  }
 
   try { fs.rmSync(outDir, { recursive: true, force: true }); } catch (e) {}
 }

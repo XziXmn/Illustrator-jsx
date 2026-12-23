@@ -3,7 +3,9 @@
   "use strict";
   var activeWrap = null;
   var menuEl = null;
+  var activeIdx = -1;
   var nativeValueDesc = Object.getOwnPropertyDescriptor(HTMLSelectElement.prototype, "value");
+  var nativeIndexDesc = Object.getOwnPropertyDescriptor(HTMLSelectElement.prototype, "selectedIndex");
 
   function ensureMenu() {
     if (menuEl) return menuEl;
@@ -22,6 +24,7 @@
     prev._btn.setAttribute("aria-expanded", "false");
     ensureMenu().hidden = true;
     activeWrap = null;
+    activeIdx = -1;
     if (restoreFocus) prev._select.focus();
   }
 
@@ -32,6 +35,27 @@
     wrap._label.textContent = opt ? opt.textContent : "";
     wrap.classList.toggle("is-disabled", !!select.disabled);
     wrap._btn.setAttribute("aria-disabled", select.disabled ? "true" : "false");
+    wrap.hidden = !!select.hidden;
+    if ((select.disabled || select.hidden) && activeWrap === wrap) closeMenu(false);
+  }
+
+  function paintActive() {
+    var menu = ensureMenu();
+    var items = menu.querySelectorAll(".yl-select-opt");
+    for (var i = 0; i < items.length; i++) {
+      items[i].classList.toggle("is-active", i === activeIdx);
+    }
+    if (activeIdx >= 0 && items[activeIdx]) items[activeIdx].scrollIntoView({ block: "nearest" });
+  }
+
+  function commitOption(select, opt) {
+    if (!opt || opt.disabled) return;
+    var changed = select.value !== opt.value;
+    if (nativeValueDesc && nativeValueDesc.set) nativeValueDesc.set.call(select, opt.value);
+    else select.value = opt.value;
+    syncLabel(select);
+    closeMenu(true);
+    if (changed) select.dispatchEvent(new Event("change", { bubbles: true }));
   }
 
   function appendOption(container, opt, select) {
@@ -49,12 +73,7 @@
     item.addEventListener("click", function (ev) {
       ev.stopPropagation();
       if (opt.disabled) return;
-      var changed = select.value !== opt.value;
-      if (nativeValueDesc && nativeValueDesc.set) nativeValueDesc.set.call(select, opt.value);
-      else select.value = opt.value;
-      syncLabel(select);
-      closeMenu(true);
-      if (changed) select.dispatchEvent(new Event("change", { bubbles: true }));
+      commitOption(select, opt);
     });
     container.appendChild(item);
   }
@@ -80,14 +99,52 @@
     var top = placeUp ? Math.max(8, rect.top - mh - gap) : Math.min(vh - mh - 8, rect.bottom + gap);
     menu.style.left = left + "px";
     menu.style.top = top + "px";
-    var cur = menu.querySelector('.yl-select-opt[aria-selected="true"]');
-    if (cur) cur.scrollIntoView({ block: "nearest" });
   }
 
-  function openMenu(wrap) {
+  function findEnabledIndex(select, from, step) {
+    var opts = select.options;
+    for (var i = from + step; i >= 0 && i < opts.length; i += step) {
+      if (!opts[i].disabled) return i;
+    }
+    return -1;
+  }
+
+  function moveActive(select, step) {
+    var opts = select.options;
+    if (!opts.length) return;
+    var cur = activeIdx;
+    if (cur < 0 || cur >= opts.length) {
+      cur = select.selectedIndex >= 0 ? select.selectedIndex : (step > 0 ? -1 : opts.length);
+    }
+    var next = findEnabledIndex(select, cur, step);
+    if (next >= 0) activeIdx = next;
+    else if (cur >= 0 && cur < opts.length) activeIdx = cur;
+    paintActive();
+  }
+
+  function moveActiveEdge(select, toEnd) {
+    var opts = select.options;
+    if (!opts.length) return;
+    if (toEnd) {
+      for (var i = opts.length - 1; i >= 0; i--) {
+        if (!opts[i].disabled) { activeIdx = i; break; }
+      }
+    } else {
+      for (var j = 0; j < opts.length; j++) {
+        if (!opts[j].disabled) { activeIdx = j; break; }
+      }
+    }
+    paintActive();
+  }
+
+  function openMenu(wrap, preferredDir) {
     var select = wrap._select;
-    if (select.disabled) return;
-    if (activeWrap === wrap) { closeMenu(false); return; }
+    if (select.disabled || select.hidden) return;
+    if (activeWrap === wrap) {
+      if (preferredDir) moveActive(select, preferredDir);
+      else closeMenu(false);
+      return;
+    }
     if (activeWrap) closeMenu(false);
     var menu = ensureMenu();
     menu.textContent = "";
@@ -110,7 +167,12 @@
     activeWrap = wrap;
     wrap.classList.add("is-open");
     wrap._btn.setAttribute("aria-expanded", "true");
+    var sel = select.selectedIndex;
+    if (sel < 0) sel = 0;
+    activeIdx = sel < select.options.length ? sel : -1;
     positionMenu(wrap);
+    if (preferredDir) moveActive(select, preferredDir);
+    else paintActive();
   }
 
   function enhanceSelect(select) {
@@ -155,23 +217,44 @@
     });
     select.addEventListener("keydown", function (ev) {
       if (select.disabled) return;
-      if (ev.key === " " || ev.key === "Enter" || ev.key === "ArrowDown" || ev.key === "ArrowUp") {
+      if (activeWrap === wrap) {
+        if (ev.key === "ArrowDown") {
+          ev.preventDefault(); ev.stopPropagation(); moveActive(select, 1);
+        } else if (ev.key === "ArrowUp") {
+          ev.preventDefault(); ev.stopPropagation(); moveActive(select, -1);
+        } else if (ev.key === "Home") {
+          ev.preventDefault(); ev.stopPropagation(); moveActiveEdge(select, false);
+        } else if (ev.key === "End") {
+          ev.preventDefault(); ev.stopPropagation(); moveActiveEdge(select, true);
+        } else if (ev.key === "Enter" || ev.key === " ") {
+          ev.preventDefault(); ev.stopPropagation();
+          if (activeIdx >= 0 && select.options[activeIdx]) commitOption(select, select.options[activeIdx]);
+        } else if (ev.key === "Escape") {
+          ev.preventDefault(); ev.stopPropagation(); closeMenu(true);
+        } else if (ev.key === "Tab") {
+          closeMenu(false);
+        }
+        return;
+      }
+      if (ev.key === " " || ev.key === "Enter") {
         ev.preventDefault();
         openMenu(wrap);
-      } else if (ev.key === "Escape" && activeWrap === wrap) {
+      } else if (ev.key === "ArrowDown" || ev.key === "ArrowUp") {
         ev.preventDefault();
-        closeMenu(true);
+        openMenu(wrap, ev.key === "ArrowDown" ? 1 : -1);
+      } else if (ev.key === "Escape") {
+        closeMenu(false);
       }
     });
     select.addEventListener("change", function () { syncLabel(select); });
 
-    // 监听动态填充 option、禁用状态切换
+    // 监听动态填充 option、禁用/隐藏状态切换
     var selfObs = new MutationObserver(function () { syncLabel(select); });
-    selfObs.observe(select, { childList: true, subtree: true, attributes: true, attributeFilter: ["disabled"] });
+    selfObs.observe(select, { childList: true, subtree: true, attributes: true, attributeFilter: ["disabled", "hidden"] });
     syncLabel(select);
   }
 
-  // 同步 JS 直接修改 select.value 时的展示文本
+  // 同步 JS 直接修改 select.value / selectedIndex 时的展示文本
   if (nativeValueDesc && nativeValueDesc.configurable) {
     Object.defineProperty(HTMLSelectElement.prototype, "value", {
       configurable: true,
@@ -179,6 +262,17 @@
       get: function () { return nativeValueDesc.get.call(this); },
       set: function (v) {
         nativeValueDesc.set.call(this, v);
+        if (this._ylWrap) syncLabel(this);
+      }
+    });
+  }
+  if (nativeIndexDesc && nativeIndexDesc.configurable) {
+    Object.defineProperty(HTMLSelectElement.prototype, "selectedIndex", {
+      configurable: true,
+      enumerable: nativeIndexDesc.enumerable,
+      get: function () { return nativeIndexDesc.get.call(this); },
+      set: function (v) {
+        nativeIndexDesc.set.call(this, v);
         if (this._ylWrap) syncLabel(this);
       }
     });
@@ -204,8 +298,14 @@
   window.addEventListener("scroll", function (ev) {
     if (activeWrap && (!menuEl || !menuEl.contains(ev.target))) closeMenu(false);
   }, true);
+  window.addEventListener("hashchange", function () { if (activeWrap) closeMenu(false); });
+  window.addEventListener("blur", function () { if (activeWrap) closeMenu(false); });
 
   var domObs = new MutationObserver(function (records) {
+    if (activeWrap) {
+      var sel = activeWrap._select;
+      if (!sel.isConnected || (sel.closest && sel.closest("[hidden]"))) closeMenu(false);
+    }
     for (var i = 0; i < records.length; i++) {
       var added = records[i].addedNodes;
       for (var j = 0; j < added.length; j++) {

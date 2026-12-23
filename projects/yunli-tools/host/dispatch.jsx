@@ -109,8 +109,12 @@ var YunLiTools = {
         var file = new File(YUNLI_HOST_DIR + "/marks.jsx");
         if (!file.exists) throw new Error("找不到标记脚本。");
         $.global.YUNLI_MARKS = payload || {};
-        $.evalFile(file);
-        return { done: true };
+        try {
+            $.evalFile(file);
+            return { done: true };
+        } finally {
+            $.global.YUNLI_MARKS = null;
+        }
     },
 
     exportTiff: function (payload) {
@@ -118,10 +122,14 @@ var YunLiTools = {
         if (!file.exists) throw new Error("找不到导出脚本。");
         $.global.YUNLI_EXPORT = payload || {};
         $.global.YUNLI_EXPORT_RESULT = null;
-        $.evalFile(file);
-        var result = $.global.YUNLI_EXPORT_RESULT;
-        $.global.YUNLI_EXPORT_RESULT = null;
-        return result || { done: true };
+        try {
+            $.evalFile(file);
+            var result = $.global.YUNLI_EXPORT_RESULT;
+            return result || { done: true };
+        } finally {
+            $.global.YUNLI_EXPORT = null;
+            $.global.YUNLI_EXPORT_RESULT = null;
+        }
     },
 
     // 条码写入当前文档 / 导出 AI·PSD。payload 可能只含 jobFile(核心写入的临时 JSON),

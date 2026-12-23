@@ -217,6 +217,12 @@ namespace YunLi.Core
                 EnsureFontOcr(Path.Combine(staging, "assets"), currentAssetsDir);
 
                 if (Directory.Exists(targetDir)) SafeDeleteDir(targetDir);
+                if (Directory.Exists(targetDir))
+                {
+                    string oldTarget = targetDir.TrimEnd(Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar)
+                        + ".old-" + Guid.NewGuid().ToString("N").Substring(0, 8);
+                    Directory.Move(targetDir, oldTarget);
+                }
                 Directory.Move(staging, targetDir);
                 staging = null;
 
@@ -394,6 +400,13 @@ namespace YunLi.Core
             {
                 string currentBase = Path.GetFullPath(AppDomain.CurrentDomain.BaseDirectory)
                     .TrimEnd(Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar);
+                // 先清理旧版本目录改名残留（*.old-*）。
+                foreach (string old in Directory.GetDirectories(hotRoot, "*.old-*"))
+                {
+                    string oldFull = Path.GetFullPath(old).TrimEnd(Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar);
+                    if (string.Equals(oldFull, currentBase, StringComparison.OrdinalIgnoreCase)) continue;
+                    SafeDeleteDir(old);
+                }
                 foreach (string sub in Directory.GetDirectories(hotRoot))
                 {
                     string name = Path.GetFileName(sub);

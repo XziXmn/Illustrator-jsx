@@ -599,6 +599,9 @@
 
   function setImposeMode(mode, focus) {
     if (imposeBusy || mode === imposeMode) return;
+    clearTimeout(imposeSelTimer);
+    imposeSelTimer = null;
+    imposeRefreshQueued = false;
     imposeMode = mode;
     imposeState = {};
     imposeModes.forEach(function (value) {
@@ -668,7 +671,7 @@
   }
 
   function imposeFillIssue() {
-    if (imposeFill.value === "row_repeat" && !imposeState.regularGrid) {
+    if (imposeFill.value === "row_repeat" && !imposeState.regularGrid && imposeState.itemCount < imposeState.dieCount) {
       return { text: "整行复排需要规则的矩形格位，请调整排列方案。", tone: "err" };
     }
     if (imposeFill.value === "band_equal") {
@@ -907,6 +910,8 @@
       if (action === "imposeStatus") imposeRefreshQueued = true;
       return;
     }
+    clearTimeout(imposeSelTimer);
+    imposeSelTimer = null;
     var previous = imposeState;
     var running = action === "imposeRun";
     var source = { sourceMode: imposeMode };
@@ -942,11 +947,14 @@
       if (action === "imposeStatus") applyImposeState({});
     }).finally(function () {
       imposeBusy = false;
-      paintImposeState();
       if (imposeRefreshQueued) {
         imposeRefreshQueued = false;
-        if (YunLiUI.route() === "impose") requestImpose("imposeStatus", null, true);
+        if (YunLiUI.route() === "impose") {
+          requestImpose("imposeStatus", null, true);
+          return;
+        }
       }
+      paintImposeState();
     });
   }
 
@@ -1000,6 +1008,7 @@
     if (current === "impose") {
       clearTimeout(imposeSelTimer);
       imposeSelTimer = setTimeout(function () {
+        imposeSelTimer = null;
         if (YunLiUI.route() === "impose") requestImpose("imposeStatus", null, true);
       }, 180);
       return;

@@ -113,6 +113,7 @@
     docPath: "",
     spots: [],
     selection: 0,
+    tableStartRow: 0,
     ready: false,
     // 用户手动改过导出目录后, 不再自动覆盖。
     dirTouched: false,
@@ -127,7 +128,7 @@
     var el = $("bc-status");
     if (!el) return;
     el.textContent = text;
-    el.className = "status" + (kind === "err" ? " is-error" : "");
+    el.className = "status" + (kind === "err" ? " err" : "");
     // 导出操作在页面底部触发, 窄窗时状态行可能滚出视口;
     // 仅显式要求时滚动, 避免每次输入重绘预览都抢走滚动位置。
     if (reveal) { try { el.scrollIntoView({ block: "nearest" }); } catch (e) {} }
@@ -140,7 +141,6 @@
   function code128RawText(subset, text) {
     var s = String(text == null ? "" : text);
     if (s === "") throw Error("请输入条码内容。");
-    if (s.indexOf("^") !== -1) throw Error("CODE128 " + subset + " 子集模式下内容不能包含 ^ 字符。");
     var out = subset === "A" ? "^103" : (subset === "B" ? "^104" : "^105");
     var i;
     if (subset === "C") {
@@ -152,7 +152,7 @@
     for (i = 0; i < s.length; i++) {
       var code = s.charCodeAt(i);
       if (subset === "A") {
-        if (code > 95 && code !== 127) throw Error("CODE128A 仅支持大写字母、数字与控制字符，第 " + (i + 1) + " 位「" + s.charAt(i) + "」不合法。");
+        if (code > 95) throw Error("CODE128A 仅支持大写字母、数字与控制字符，第 " + (i + 1) + " 位「" + s.charAt(i) + "」不合法。");
         out += "^" + pad3(code >= 32 ? code - 32 : code + 64);
       } else {
         if (code < 32 || code > 127) throw Error("CODE128B 仅支持 ASCII 可见字符，第 " + (i + 1) + " 位不在范围内。");
@@ -253,6 +253,7 @@
 
   function readDisplayText(def, text) {
     var fallback = String(text == null ? "" : text);
+    if (def && (def.bcid === "code39ext" || def.bcid === "code93ext")) return fallback;
     if (!bwip) return fallback;
     try {
       var opts = encodeOptions(def, text);
@@ -314,7 +315,8 @@
 
   function extraTextFor(item, idx) {
     if (item.mode === "seq") {
-      var num = (Number(item.start) || 1) + idx;
+      var base = Number(item.start);
+      var num = (isFinite(base) ? base : 1) + idx;
       var pad = Math.max(0, Math.min(12, Number(item.pad) || 0));
       var body = pad > 0 ? ("000000000000" + num).slice(-Math.max(pad, String(num).length)) : String(num);
       return String(item.prefix || "") + body;
@@ -326,7 +328,7 @@
     }
     if (item.mode === "table") {
       var rows = state.table && state.table.rows ? state.table.rows : [];
-      var row = rows[idx];
+      var row = rows[(state.tableStartRow || 0) + idx];
       if (!row) return "";
       var col = Math.max(0, Number(item.col) || 0);
       return String(row[col] == null ? "" : row[col]).trim();
@@ -884,6 +886,45 @@
     return SYM_INDEX[key] || SYM_INDEX.CODE128;
   }
 
+  function customSizeLabel() {
+    var w = Math.max(1, Number($("bc-exp-w").value) || 50);
+    var h = Math.max(1, Number($("bc-exp-h").value) || 30);
+    var unit = $("bc-exp-unit").value || "mm";
+    if (unit === "px") {
+      w = w * 25.4 / 96;
+      h = h * 25.4 / 96;
+    }
+    return Math.round(w) + "x" + Math.round(h) + "mm";
+  }
+
+  function currentSizeLabel() {
+    if ($("bc-exp-size-mode").value === "custom") return customSizeLabel();
+    var v = state.lastVec;
+    if (v && v.widthMm > 0 && v.heightMm > 0) {
+      return Math.round(v.widthMm) + "x" + Math.round(v.heightMm) + "mm";
+    }
+    return customSizeLabel();
+  }
+
+  function syncLayoutGridRow() {
+    var row = $("bc-layout-grid-row");
+    if (!row) return;
+    var dest = getRadio("bc-dest");
+    var expMode = $("bc-exp-mode").value;
+    row.hidden = !(dest === "ai" || (dest === "file" && expMode === "layout"));
+  }
+
+  function syncExportModeForFormat() {
+    var modeEl = $("bc-exp-mode");
+    var fmtEl = $("bc-exp-fmt");
+    if (!modeEl || !fmtEl) return;
+    var fmt = fmtEl.value || "pdf";
+    if (fmt === "xlsx") modeEl.value = "excel";
+    else if (modeEl.value === "excel") modeEl.value = "layout";
+    else if (modeEl.value === "onepage" && fmt !== "pdf") modeEl.value = "layout";
+    syncLayoutGridRow();
+  }
+
   function sampleName(tpl) {
     var def = currentDef();
     var items = getItems();
@@ -899,7 +940,7 @@
       .replace(/\{data\}/g, items[0] || def.sample)
       .replace(/\{copy\}/g, "1")
       .replace(/\{total\}/g, String(items.length || 1))
-      .replace(/\{size\}/g, "50x30mm")
+      .replace(/\{size\}/g, currentSizeLabel())
       .replace(/\{rand\}/g, "0000");
   }
 
@@ -961,6 +1002,7 @@
     else setStatus(error, "err");
     $("bc-run").disabled = !items.length || state.busy;
     updateNamePreview();
+    syncLayoutGridRow();
   }
 
   function updateRulePreview() {
@@ -1014,11 +1056,12 @@
     }).catch(function () { populateFonts(FONT_FALLBACK); });
   }
 
-  function appendItems(lines) {
+  function appendItems(lines, dedupe) {
     var existing = getItems();
+    var allowDedupe = dedupe !== false;
     lines.forEach(function (l) {
       var v = String(l || "").trim();
-      if (v && existing.indexOf(v) === -1) existing.push(v);
+      if (v && (!allowDedupe || existing.indexOf(v) === -1)) existing.push(v);
     });
     $("bc-content").value = existing.join("\n");
     $("bc-sep").value = "newline";
@@ -1068,6 +1111,7 @@
       colSel.appendChild(opt2);
     }
     $("bc-table-row").value = "1";
+    state.tableStartRow = 0;
     renderExtraList();
     setStatus("表格已就绪：" + state.table.rows.length + " 行 × " + Math.max(1, state.table.headers.length) + " 列。", "");
   }
@@ -1078,11 +1122,13 @@
     var start = Math.max(0, (parseInt($("bc-table-row").value, 10) || 1) - 1);
     var lines = [];
     for (var r = start; r < state.table.rows.length; r++) {
-      var v = state.table.rows[r][col];
+      var row = state.table.rows[r];
+      var v = row ? row[col] : null;
       if (v != null && String(v).trim()) lines.push(String(v).trim());
     }
     if (!lines.length) { setStatus("所选列没有可用数据。", "err"); return; }
-    appendItems(lines);
+    state.tableStartRow = start;
+    appendItems(lines, false);
     setStatus("已导入 " + lines.length + " 条数据。", "");
   }
 
@@ -1110,6 +1156,8 @@
     });
     if (!cleaned.length) { setStatus("没有可整理的有效数据。", "err"); return; }
     $("bc-content").value = cleaned.join("\n");
+    $("bc-sep").value = "newline";
+    $("bc-sep-custom").hidden = true;
     state.index = 0;
     renderPreview();
     setStatus("已整理为 " + cleaned.length + " 条唯一编码。", "");
@@ -1166,7 +1214,8 @@
     setBusy(true);
     return window.YunLiTool.request("barcodeRunAi", payload).then(function (data) {
       var count = data && data.count !== undefined ? data.count : vectors.length;
-      setStatus("已生成 " + count + " 个条码到「" + ((data && data.layer) || "当前图层") + "」，可用 Ctrl+Z 撤回。", "", true);
+      var warn = data && data.warnings && data.warnings.length ? " 警告：" + data.warnings.join("；") : "";
+      setStatus("已生成 " + count + " 个条码到「" + ((data && data.layer) || "当前图层") + "」，可用 Ctrl+Z 撤回。" + warn, warn ? "err" : "", true);
     }).then(function () { setBusy(false); }, function (e) { setBusy(false); throw e; });
   }
 
@@ -1201,7 +1250,8 @@
     setBusy(true);
     return window.YunLiTool.request("barcodeExportFiles", payload).then(function (data) {
       var count = data && data.count !== undefined ? data.count : 0;
-      setStatus("导出完成：" + count + " 个文件已写入 " + dir + "。", "", true);
+      var warn = data && data.warnings && data.warnings.length ? " 警告：" + data.warnings.join("；") : "";
+      setStatus("导出完成：" + count + " 个文件已写入 " + dir + "。" + warn, warn ? "err" : "", true);
     }).then(function () { setBusy(false); }, function (e) { setBusy(false); throw e; });
   }
 
@@ -1389,18 +1439,29 @@
     $("bc-dest-ai").hidden = val !== "ai";
     $("bc-dest-file").hidden = val !== "file";
     $("bc-run").textContent = val === "ai" ? "生成到 AI" : "导出文件";
+    syncLayoutGridRow();
     renderPreview();
   });
   $("bc-exp-mode").addEventListener("change", function () {
     if (this.value === "onepage") $("bc-exp-fmt").value = "pdf";
     else if (this.value === "excel") $("bc-exp-fmt").value = "xlsx";
+    else if ($("bc-exp-fmt").value === "xlsx") $("bc-exp-fmt").value = "pdf";
+    syncLayoutGridRow();
     renderPreview();
   });
-  $("bc-exp-fmt").addEventListener("change", renderPreview);
+  $("bc-exp-fmt").addEventListener("change", function () {
+    syncExportModeForFormat();
+    renderPreview();
+  });
   $("bc-exp-size-mode").addEventListener("change", function () {
     var custom = this.value === "custom";
     $("bc-exp-custom-size").hidden = !custom;
     $("bc-exp-fit-row").hidden = !custom;
+    updateNamePreview();
+  });
+  ["bc-exp-w", "bc-exp-h", "bc-exp-unit"].forEach(function (id) {
+    $(id).addEventListener("input", updateNamePreview);
+    $(id).addEventListener("change", updateNamePreview);
   });
   $("bc-exp-tpl").addEventListener("input", updateNamePreview);
   $("bc-exp-tpl-preset").addEventListener("change", function () {

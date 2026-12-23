@@ -185,6 +185,7 @@ var yunliMode = false;
 var yunliCarryLayers = [];
 var yunliLayerExport = null;
 var yunliJpgTempDir = null;
+var yunliBoardEntries = null;
 
 var scriptFile = new File($.fileName);
 var scriptFolder = scriptFile.parent;
@@ -628,6 +629,24 @@ function exportArtboardToJpgDirect(resolution, abIndex0, filePath, antiAliasingT
 	    grayProcessMap = {};
 	    fillArtboardSet(cmykArtboardSet, cmykProcessMap, cmyk.boards || []);
 	    fillArtboardSet(grayArtboardSet, grayProcessMap, gray.boards || []);
+    yunliBoardEntries = [];
+    var yunliCmykBoardsRaw = cmyk.boards || [];
+    var yunliGrayBoardsRaw = gray.boards || [];
+    var yunliBoardLoop;
+    for (yunliBoardLoop = 0; yunliBoardLoop < yunliCmykBoardsRaw.length; yunliBoardLoop++) {
+        var yunliCmykItem = yunliCmykBoardsRaw[yunliBoardLoop];
+        if (!yunliCmykItem || !yunliCmykItem.name) continue;
+        var yunliCmykIdx = parseInt(yunliCmykItem.index, 10);
+        if (!isFinite(yunliCmykIdx) || yunliCmykIdx < 0 || yunliCmykIdx >= artboards.length) yunliCmykIdx = -1;
+        yunliBoardEntries.push({ name: String(yunliCmykItem.name), process: yunliCmykItem.process || "无", index: yunliCmykIdx, color: "cmyk" });
+    }
+    for (yunliBoardLoop = 0; yunliBoardLoop < yunliGrayBoardsRaw.length; yunliBoardLoop++) {
+        var yunliGrayItem = yunliGrayBoardsRaw[yunliBoardLoop];
+        if (!yunliGrayItem || !yunliGrayItem.name) continue;
+        var yunliGrayIdx = parseInt(yunliGrayItem.index, 10);
+        if (!isFinite(yunliGrayIdx) || yunliGrayIdx < 0 || yunliGrayIdx >= artboards.length) yunliGrayIdx = -1;
+        yunliBoardEntries.push({ name: String(yunliGrayItem.name), process: yunliGrayItem.process || "无", index: yunliGrayIdx, color: "gray" });
+    }
 
 	    // 常驻携带图层: 所有导出图里都可见的顶层图层(如印刷标记图层)
 	    yunliCarryLayers = [];
@@ -708,24 +727,45 @@ if (myReturn == true) {
     var grayArtboardNames = getObjectKeys(grayArtboardSet);
     var cmykArtboardNames = getObjectKeys(cmykArtboardSet);
 
-    var grayProcessGroups = {};
-    for(var i = 0; i < grayArtboardNames.length; i++) {
-        var artboardName = grayArtboardNames[i];
-        var process = grayProcessMap[artboardName] || "无";
-        if(!grayProcessGroups[process]) {
-            grayProcessGroups[process] = [];
+    var resolveBoardIndex0 = function (entry) {
+        if (entry && typeof entry.index === "number" && entry.index >= 0 && entry.index < artboards.length) return entry.index;
+        if (entry && artboardIndexMap[entry.name]) {
+            var mapped = artboardIndexMap[entry.name] - 1;
+            if (mapped >= 0 && mapped < artboards.length) return mapped;
         }
-        grayProcessGroups[process].push(artboardName);
-    }
+        return -1;
+    };
+    var boardNameCountInGroup = function (group, name) {
+        var cnt = 0;
+        for (var bi = 0; bi < group.length; bi++) {
+            if (group[bi] && group[bi].name === name) cnt++;
+        }
+        return cnt;
+    };
 
+    var grayProcessGroups = {};
     var cmykProcessGroups = {};
-    for(var i = 0; i < cmykArtboardNames.length; i++) {
-        var artboardName = cmykArtboardNames[i];
-        var process = cmykProcessMap[artboardName] || "无";
-        if(!cmykProcessGroups[process]) {
-            cmykProcessGroups[process] = [];
+    var groupBuild;
+    if (yunliMode && yunliBoardEntries && yunliBoardEntries.length > 0) {
+        for (groupBuild = 0; groupBuild < yunliBoardEntries.length; groupBuild++) {
+            var boardEntry = yunliBoardEntries[groupBuild];
+            var targetGroups = boardEntry.color === "gray" ? grayProcessGroups : cmykProcessGroups;
+            if (!targetGroups[boardEntry.process]) targetGroups[boardEntry.process] = [];
+            targetGroups[boardEntry.process].push({ name: boardEntry.name, process: boardEntry.process, index: boardEntry.index });
         }
-        cmykProcessGroups[process].push(artboardName);
+    } else {
+        for (groupBuild = 0; groupBuild < grayArtboardNames.length; groupBuild++) {
+            var grayName = grayArtboardNames[groupBuild];
+            var grayProc = grayProcessMap[grayName] || "无";
+            if (!grayProcessGroups[grayProc]) grayProcessGroups[grayProc] = [];
+            grayProcessGroups[grayProc].push({ name: grayName, process: grayProc, index: (artboardIndexMap[grayName] || 1) - 1 });
+        }
+        for (groupBuild = 0; groupBuild < cmykArtboardNames.length; groupBuild++) {
+            var cmykName = cmykArtboardNames[groupBuild];
+            var cmykProc = cmykProcessMap[cmykName] || "无";
+            if (!cmykProcessGroups[cmykProc]) cmykProcessGroups[cmykProc] = [];
+            cmykProcessGroups[cmykProc].push({ name: cmykName, process: cmykProc, index: (artboardIndexMap[cmykName] || 1) - 1 });
+        }
     }
 
     // 导出前后必须完整恢复图层可见性与活动画板, 无论成功或失败
@@ -753,15 +793,19 @@ if (myReturn == true) {
             for (var process in grayProcessGroups) {
                 var processArtboards = grayProcessGroups[process];
                 var processSuffix = process === "无" ? "_gray" : "_" + process;
-                var grayFilePath = new File(ljInput.text + "/" + docName + processSuffix + ".tif");
+                var grayStem = docName + processSuffix;
+                var grayFilePath = new File(ljInput.text + "/" + grayStem + ".tif");
                 log("正在导出灰度TIFF: " + grayFilePath.fullName + " (PPI: " + grayPpiValue + ")");
 
                 for(var i = 0; i < processArtboards.length; i++) {
-                    var artboardName = processArtboards[i];
-                    if(artboardIndexMap[artboardName]) {
-                        exportArtboardsToTIFF(grayPpiValue, artboardIndexMap[artboardName], ImageColorSpace.GrayScale, grayFilePath, grayAntiAliasValue, grayCompression.value);
+                    var gEntry = processArtboards[i];
+                    var gAb0 = resolveBoardIndex0(gEntry);
+                    if (gAb0 >= 0) {
+                        var gCallStem = grayStem + (boardNameCountInGroup(processArtboards, gEntry.name) > 1 ? ("_ab" + (gAb0 + 1)) : "");
+                        var gCallFile = new File(ljInput.text + "/" + gCallStem + ".tif");
+                        exportArtboardsToTIFF(grayPpiValue, gAb0 + 1, ImageColorSpace.GrayScale, gCallFile, grayAntiAliasValue, grayCompression.value);
                         exportedCount++;
-                        log("  - 导出画板: " + artboardName + " (工艺: " + process + ")");
+                        log("  - 导出画板: " + gEntry.name + " (工艺: " + process + ")");
                     }
                 }
             }
@@ -773,15 +817,19 @@ if (myReturn == true) {
             for (var process in cmykProcessGroups) {
                 var processArtboards = cmykProcessGroups[process];
                 var processSuffix = process === "无" ? "" : "_" + process;
-                var cmykFilePath = new File(ljInput.text + "/" + docName + processSuffix + ".tif");
+                var cmykStem = docName + processSuffix;
+                var cmykFilePath = new File(ljInput.text + "/" + cmykStem + ".tif");
                 log("正在导出CMYK TIFF: " + cmykFilePath.fullName + " (PPI: " + cmykPpiValue + ")");
 
                 for(var i = 0; i < processArtboards.length; i++) {
-                    var artboardName = processArtboards[i];
-                    if(artboardIndexMap[artboardName]) {
-                        exportArtboardsToTIFF(cmykPpiValue, artboardIndexMap[artboardName], ImageColorSpace.CMYK, cmykFilePath, cmykAntiAliasValue, cmykCompression.value);
+                    var cEntry = processArtboards[i];
+                    var cAb0 = resolveBoardIndex0(cEntry);
+                    if (cAb0 >= 0) {
+                        var cCallStem = cmykStem + (boardNameCountInGroup(processArtboards, cEntry.name) > 1 ? ("_ab" + (cAb0 + 1)) : "");
+                        var cCallFile = new File(ljInput.text + "/" + cCallStem + ".tif");
+                        exportArtboardsToTIFF(cmykPpiValue, cAb0 + 1, ImageColorSpace.CMYK, cCallFile, cmykAntiAliasValue, cmykCompression.value);
                         exportedCount++;
-                        log("  - 导出画板: " + artboardName + " (工艺: " + process + ")");
+                        log("  - 导出画板: " + cEntry.name + " (工艺: " + process + ")");
                     }
                 }
             }
@@ -803,8 +851,10 @@ if (myReturn == true) {
                 for (var abAll = 0; abAll < artboards.length; abAll++) targetAb.push(abAll);
             } else {
                 var abOne = parseInt(lx.scope, 10);
-                if (isFinite(abOne) && abOne >= 0 && abOne < artboards.length) targetAb.push(abOne);
-                else for (var abAny = 0; abAny < artboards.length; abAny++) targetAb.push(abAny);
+                if (!isFinite(abOne) || abOne < 0 || abOne >= artboards.length) {
+                    throw new Error("指定的画板编号无效（共 " + artboards.length + " 个画板），请刷新后重试。");
+                }
+                targetAb.push(abOne);
             }
 
             var usedStems = {};
@@ -834,15 +884,20 @@ if (myReturn == true) {
                 for (var ti = 0; ti < targetAb.length; ti++) {
                     var ab0 = targetAb[ti];
                     var ab1 = ab0 + 1;
-                    var abSuffix = artboards.length > 1 ? ("_" + sanitizeExportName(artboards[ab0].name)) : "";
+                    var abDupCount = 0;
+                    for (var dupIdx = 0; dupIdx < artboards.length; dupIdx++) {
+                        if (artboards[dupIdx] && artboards[dupIdx].name === artboards[ab0].name) abDupCount++;
+                    }
+                    var layerStem = baseStem + (abDupCount > 1 ? ("_ab" + ab1) : "");
+                    var abSuffix = artboards.length > 1 ? ("_" + sanitizeExportName(artboards[ab0].name) + (abDupCount > 1 ? ("_ab" + ab1) : "")) : "";
 
                     if (layerFmt === "tif") {
-                        var tifFile = new File(ljInput.text + "/" + baseStem + ".tif");
+                        var tifFile = new File(ljInput.text + "/" + layerStem + ".tif");
                         exportArtboardsToTIFF(layerPpi, ab1, layerColorSpace, tifFile, layerAaMethod, layerLzw);
                         exportedCount++;
                         log("  - 按图层导出 TIFF: " + safeName + " / " + artboards[ab0].name);
                     } else if (layerFmt === "psd") {
-                        var psdFile = new File(ljInput.text + "/" + baseStem + ".psd");
+                        var psdFile = new File(ljInput.text + "/" + layerStem + ".psd");
                         exportArtboardToPSD(layerPpi, ab1, layerColorSpace, psdFile, layerAaText);
                         exportedCount++;
                         log("  - 按图层导出 PSD: " + safeName + " / " + artboards[ab0].name);

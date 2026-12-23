@@ -385,4 +385,57 @@ const plain = (v) => JSON.parse(JSON.stringify(v));
   }
 }
 
+// 6. 同名画板双选：按 index 逐项导出，输出基名追加 _abN 防覆盖
+{
+  const env = createHostEnv({ activeArtboard: 0 });
+  try {
+    env.boards[1].name = "正面";
+    env.context.$.global.YUNLI_EXPORT = {
+      folder: env.outDir,
+      carryLayers: [],
+      cmyk: {
+        ppi: 360,
+        antialias: "优化文字",
+        lzw: true,
+        boards: [
+          { index: 0, name: "正面", process: "无" },
+          { index: 1, name: "正面", process: "无" }
+        ]
+      }
+    };
+    vm.runInNewContext(exportCode, env.context);
+    assert.equal(env.exportCalls.length, 2, "同名画板应导出 2 次");
+    assert.equal(String(env.exportCalls[0].options.artboardRange), "1");
+    assert.equal(String(env.exportCalls[1].options.artboardRange), "2");
+    assert.equal(path.basename(env.exportCalls[0].file), "测试稿件_ab1.tif");
+    assert.equal(path.basename(env.exportCalls[1].file), "测试稿件_ab2.tif");
+  } finally {
+    env.cleanup();
+  }
+}
+
+// 7. 按图层导出 scope 越界必须报错并恢复状态
+{
+  const env = createHostEnv({ activeArtboard: 1 });
+  try {
+    env.context.$.global.YUNLI_EXPORT = {
+      folder: env.outDir,
+      carryLayers: [2],
+      layerExport: {
+        format: "tif",
+        ppi: 360,
+        antialias: "优化文字",
+        scope: "99",
+        layers: [{ index: 1, name: "白墨", color: "gray" }]
+      }
+    };
+    assert.throws(() => vm.runInNewContext(exportCode, env.context), /画板编号无效/);
+    assert.equal(env.exportCalls.length, 0, "越界后不得调用 exportFile");
+    assert.deepEqual(env.layerState.map((l) => l.visible), [true, false, false, true]);
+    assert.equal(env.boards.getActiveArtboardIndex(), 1);
+  } finally {
+    env.cleanup();
+  }
+}
+
 console.log("按图层导出与常驻图层离线宿主测试通过");

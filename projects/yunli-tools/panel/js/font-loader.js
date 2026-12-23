@@ -9,7 +9,7 @@
     if (loaded[file]) return Promise.resolve();
     return new Promise(function (resolve, reject) {
       var node = document.createElement("script");
-      node.src = new URL(file + "?v=25", base).href;
+      node.src = new URL(file + "?v=26", base).href;
       node.onload = function () { loaded[file] = true; resolve(); };
       node.onerror = function () {
         node.remove();

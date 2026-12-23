@@ -41,7 +41,7 @@ namespace YunLi.Core
 {
     internal static class Program
     {
-        public const string Version = "0.5.2";
+        public const string Version = "0.5.3";
 
         internal static string AipPath;
         internal static string HostPath;
@@ -282,9 +282,12 @@ namespace YunLi.Core
                                 throw new Exception("AI 包路径无效。");
                             string dir = Path.GetDirectoryName(target);
                             if (!Directory.Exists(dir)) Directory.CreateDirectory(dir);
+                            string part = target + ".part";
                             using (Stream s = entry.Open())
-                            using (FileStream fs = File.Create(target))
+                            using (FileStream fs = File.Create(part))
                                 s.CopyTo(fs);
+                            if (File.Exists(target)) File.Delete(target);
+                            File.Move(part, target);
                         }
                     }
                     Log("ai-pack extract done");
@@ -701,18 +704,28 @@ namespace YunLi.Core
 
         private void Deliver(object body)
         {
+            if (IsDisposed || !IsHandleCreated) return;
             string encoded = Convert.ToBase64String(Encoding.UTF8.GetBytes(Json.Encode(body)));
             string script = "window.__yunliDeliver&&window.__yunliDeliver('" + encoded + "')";
             Action run = delegate
             {
                 try
                 {
-                    if (webView != null && webView.CoreWebView2 != null)
+                    if (webView != null && !webView.IsDisposed && webView.CoreWebView2 != null)
                         webView.CoreWebView2.ExecuteScriptAsync(script);
                 }
                 catch (Exception ex) { Program.Log("deliver " + ex.Message); }
             };
-            if (InvokeRequired) BeginInvoke(run);
+            bool needInvoke;
+            try { needInvoke = InvokeRequired; }
+            catch (ObjectDisposedException) { return; }
+            catch (InvalidOperationException) { return; }
+            if (needInvoke)
+            {
+                try { BeginInvoke(run); }
+                catch (ObjectDisposedException) { }
+                catch (InvalidOperationException) { }
+            }
             else run();
         }
 
@@ -1193,7 +1206,7 @@ namespace YunLi.Core
                         object result = OcrEngine.Recognize(image, assets, lang, vertical);
                         watch.Stop();
                         Program.Log("ocr-done " + watch.ElapsedMilliseconds + "ms vertical=" + (vertical ? "1" : "0"));
-                        return AiRescueInstance(image, result, forceAi ? 0.0 : 0.85);
+                        return AiRescueInstance(image, result, forceAi ? 1.01 : 0.85);
                     }).ContinueWith(delegate(Task<object> task)
                     {
                         if (task.IsFaulted)

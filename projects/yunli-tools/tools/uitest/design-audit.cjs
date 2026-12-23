@@ -162,6 +162,10 @@ async function routeAssets(page) {
         assert.deepEqual(await panel.locator(".segmented").evaluate(el => [el.offsetWidth, el.offsetHeight]),[136,24],label + " 形状分段控件尺寸");
         assert.ok(await panel.locator("select").evaluateAll(els => els.every(el => el.offsetWidth === 136)),label + " 选择器宽度");
       }
+      if (font) {
+        const visibleFootModes = await page.locator(".font-foot .font-actions").evaluateAll(els => els.filter(e => !e.hidden).map(e => e.getAttribute("data-mode")));
+        assert.deepEqual(visibleFootModes,[surface],label + " 字体页底部操作栏随页签切换");
+      }
       assert.ok(result.numericWidths.every(w => w >= 47 && w <= 53),label + " 数值框宽度应固定在 48–52px");
       if (surface === "marks") assert.ok(Math.abs(result.markPositionWidth - result.numericWidths[0]) < 1,label + " 位置选择器与数值框等宽");
       assert.equal(result.repeatedUnits,false,label + " 不重复标注 mm");
@@ -862,6 +866,60 @@ async function routeAssets(page) {
     assert.equal(await nanoToggle.getAttribute("data-color"), "gray", "纳米图层应默认灰度");
     assert.equal(await movedMarkPin.getAttribute("aria-pressed"), "true", "切换到同名的另一份文档后重新预钉");
     await layers.close();
+    // 条码页：自定义下拉键盘可达、切页关菜单、错误态 .err、导出联动与窄窗尺寸。
+    const bc = await browser.newPage({viewport:{width:340,height:520}});
+    await routeAssets(bc);
+    await bc.addInitScript(mock);
+    await bc.goto("http://local.test/index.html#barcode");
+    await bc.waitForFunction(() => {
+      const sel = document.getElementById("bc-ruler");
+      return sel && sel._ylWrap && document.getElementById("bc-status").textContent.length > 0;
+    });
+    await bc.evaluate(() => {
+      window.__rulerChanges = 0;
+      document.getElementById("bc-ruler").addEventListener("change", () => { window.__rulerChanges++; });
+    });
+    const rsel = bc.locator("#bc-ruler");
+    await rsel.focus();
+    await rsel.press("ArrowDown");
+    assert.equal(await bc.locator(".yl-select-menu").isVisible(), true, "方向键打开自定义下拉");
+    await rsel.press("ArrowDown");
+    await rsel.press("Enter");
+    assert.equal(await bc.locator(".yl-select-menu").isVisible(), false, "Enter 提交并关闭下拉");
+    assert.equal(await bc.evaluate(() => window.__rulerChanges), 1, "Enter 选择触发一次 change");
+    await rsel.press("ArrowDown");
+    assert.equal(await bc.locator(".yl-select-menu").isVisible(), true);
+    await rsel.press("Escape");
+    assert.equal(await bc.locator(".yl-select-menu").isVisible(), false, "Escape 关闭下拉");
+    await rsel.press("ArrowDown");
+    assert.equal(await bc.locator(".yl-select-menu").isVisible(), true);
+    await bc.evaluate(() => { location.hash = "marks"; });
+    await bc.waitForFunction(() => document.querySelector(".yl-select-menu").hidden === true);
+    await bc.evaluate(() => { location.hash = "barcode"; });
+    await bc.waitForFunction(() => !document.getElementById("view-barcode").hidden);
+    // 错误状态使用 .err 类
+    await bc.locator("#bc-content").fill("");
+    assert.ok(await bc.locator("#bc-status").evaluate(el => el.classList.contains("err")), "无内容错误应使用 status err 类");
+    await bc.locator("#bc-content").fill("ABC-123");
+    assert.equal(await bc.locator("#bc-status").evaluate(el => el.classList.contains("err")), false, "有效内容清除 err 类");
+    // 导出页：列数/间距在文件排版模式可见、模式/格式联动、窄窗尺寸
+    await bc.locator("#bc-tab-export").click();
+    await bc.locator("#bc-panel-export").waitFor({state:"visible"});
+    await bc.locator('#bc-dest .seg-btn[data-value="file"]').click();
+    assert.equal(await bc.locator("#bc-layout-grid-row").isVisible(), true, "文件排版导出应显示列数/间距");
+    await bc.locator("#bc-exp-mode").selectOption("single");
+    assert.equal(await bc.locator("#bc-layout-grid-row").isVisible(), false, "文件单文件模式应隐藏列数/间距");
+    await bc.locator("#bc-exp-fmt").selectOption("xlsx");
+    assert.equal(await bc.locator("#bc-exp-mode").inputValue(), "excel", "选择 xlsx 自动切到表格导出");
+    await bc.locator("#bc-exp-mode").selectOption("layout");
+    assert.equal(await bc.locator("#bc-exp-fmt").inputValue(), "pdf", "切回排版导出自动离开 xlsx");
+    await bc.locator("#bc-exp-mode").selectOption("onepage");
+    assert.equal(await bc.locator("#bc-exp-fmt").inputValue(), "pdf", "一页一码强制 PDF");
+    await bc.locator("#bc-exp-size-mode").selectOption("custom");
+    await bc.locator("#bc-exp-fit-row").waitFor({state:"visible"});
+    const fitWidth = await bc.locator('.yl-select[data-for="bc-exp-fit"]').evaluate(el => el.getBoundingClientRect().width);
+    assert.equal(Math.round(fitWidth),136,"340px 窄窗下填充方式选择器宽 136px");
+    await bc.close();
     console.log(count + "/" + sizes.length * surfaces.length * 2 + " 布局检查通过（模拟桥）");
   } finally { await browser.close(); }
 })().catch(error => { console.error(error); process.exitCode = 1; });

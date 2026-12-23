@@ -450,6 +450,8 @@ typedef struct {
     AIBoolean (*IsStroke)(AIParserPaintField pf);                                          /* 42 */
     AIErr     (*GetFill)(AIParserPaintField pf, AIFillStyle *fill, void *paintData);       /* 43 */
     AIErr     (*GetStroke)(AIParserPaintField pf, AIStrokeStyle *stroke, void *paintData); /* 44 */
+    void     *pad45_76[32];                                                                /* 45..76 */
+    AIErr     (*GetPaintFieldVisible)(AIParserPaintField pf, AIBoolean *visible);          /* 77 */
 } AIArtStyleParserSuiteMin;
 
 typedef struct {
@@ -562,6 +564,7 @@ static struct {
     AIBlendStyleSuiteMin      *blend;
     AIArtStyleSuiteMin        *artStyle;
     AIArtStyleParserSuiteMin  *styleParser;
+    int                        styleParserVer;
     AITransformArtSuiteMin    *xform;
 } N;
 
@@ -582,6 +585,15 @@ YUNLI_NATIVE_API void __cdecl YunLiNativeShutdown(void)
     g_imposeDoc = NULL;
     ClearImposePicked();
     memset(&N, 0, sizeof(N));
+}
+
+static int PaintFieldIsVisible(AIParserPaintField pf)
+{
+    AIBoolean vis = 1;
+    if (N.styleParserVer >= 6 && N.styleParser && N.styleParser->GetPaintFieldVisible && pf) {
+        if (N.styleParser->GetPaintFieldVisible(pf, &vis) == 0 && !vis) return 0;
+    }
+    return 1;
 }
 
 static const void *AcquireRange(const char *name, int maxVer, int minVer)
@@ -615,7 +627,18 @@ static int EnsureSuites(void)
     N.cc    = (AICustomColorSuiteMin *)AcquireRange("AI Custom Color Suite", 8, 6);
     N.blend = (AIBlendStyleSuiteMin *) AcquireRange("AI Blend Style Suite", 5, 4);
     N.artStyle = (AIArtStyleSuiteMin *)AcquireRange("AI Art Style Suite", 8, 6);
-    N.styleParser = (AIArtStyleParserSuiteMin *)AcquireRange("AI Art Style Parser Suite", 9, 5);
+    {
+        const void *sp = NULL;
+        for (int v = 9; v >= 5; v--) {
+            const void *s = NULL;
+            if (N.basic->AcquireSuite("AI Art Style Parser Suite", v, &s) == 0 && s) {
+                sp = s;
+                N.styleParserVer = v;
+                break;
+            }
+        }
+        N.styleParser = (AIArtStyleParserSuiteMin *)sp;
+    }
     N.xform = (AITransformArtSuiteMin *)AcquireRange("AI Transform Art Suite", 3, 1);
     if (!N.doc || !N.art || !N.raster || !N.path || !N.style || !N.match || !N.mem || !N.layer || !N.group || !N.cc) {
         return 0;
@@ -863,6 +886,97 @@ static int IsArtVisibleAndUnlocked(AIArtHandle art)
     return 1;
 }
 
+static int PathOrCompoundHasFill(AIArtHandle art);
+static int CompoundHasClosedPath(AIArtHandle art);
+
+typedef struct {
+    AIArtHandle art;
+    AIRealRect  bounds;
+} CompoundChildRect;
+
+static int IsCompoundChildClosedPath(AIArtHandle ch, int requireNoFill)
+{
+    if (!ch || !IsArtVisibleAndUnlocked(ch)) return 0;
+    short t = 0;
+    if (N.art->GetArtType(ch, &t) != 0 || t != kPathArt) return 0;
+    int32_t attr = 0;
+    if (N.art->GetArtUserAttr(ch, kArtIsClipMask, &attr) == 0 && (attr & kArtIsClipMask)) return 0;
+    AIBoolean isGuide = 0, closed = 0;
+    N.path->GetPathGuide(ch, &isGuide);
+    N.path->GetPathClosed(ch, &closed);
+    if (isGuide || !closed) return 0;
+    if (requireNoFill && PathOrCompoundHasFill(ch)) return 0;
+    return 1;
+}
+
+static int CompoundRectContained(const CompoundChildRect *items, int count, int idx)
+{
+    const AIRealRect *a = &items[idx].bounds;
+    for (int j = 0; j < count; j++) {
+        if (j == idx) continue;
+        const AIRealRect *b = &items[j].bounds;
+        if (b->left <= a->left + 0.5 && b->right >= a->right - 0.5 &&
+            b->bottom <= a->bottom + 0.5 && b->top >= a->top - 0.5) {
+            int same = fabs(b->left - a->left) <= 0.5 && fabs(b->right - a->right) <= 0.5 &&
+                       fabs(b->bottom - a->bottom) <= 0.5 && fabs(b->top - a->top) <= 0.5;
+            if (!same || j < idx) return 1;
+        }
+    }
+    return 0;
+}
+
+/* 从复合路径中拆出独立外轮廓刀线(例如整版多格刀模); 少于 2 个外框时返回 0 并清空 out */
+static int CollectCompoundOuterPaths(AIArtHandle cp, int requireNoFill, ArtVec *out)
+{
+    if (!out) return 0;
+    out->count = 0;
+    if (!cp) return 0;
+    short t = 0;
+    if (N.art->GetArtType(cp, &t) != 0 || t != kCompoundPathArt) return 0;
+    if (!IsArtVisibleAndUnlocked(cp)) return 0;
+    if (requireNoFill && PathOrCompoundHasFill(cp)) return 0;
+
+    CompoundChildRect *items = NULL;
+    int count = 0, cap = 0;
+    AIArtHandle ch = NULL;
+    if (N.art->GetArtFirstChild(cp, &ch) == 0) {
+        while (ch) {
+            if (IsCompoundChildClosedPath(ch, requireNoFill)) {
+                AIRealRect rb;
+                if (N.art->GetArtTransformBounds(ch, NULL, kVisibleBounds | kNoStrokeBounds, &rb) == 0 &&
+                    (rb.right - rb.left) > 0.5 && (rb.top - rb.bottom) > 0.5) {
+                    if (count >= cap) {
+                        int nc = cap ? cap * 2 : 8;
+                        CompoundChildRect *ni = (CompoundChildRect *)realloc(items, (size_t)nc * sizeof(*ni));
+                        if (!ni) break;
+                        items = ni;
+                        cap = nc;
+                    }
+                    items[count].art = ch;
+                    items[count].bounds = rb;
+                    count++;
+                }
+            }
+            AIArtHandle nx = NULL;
+            if (N.art->GetArtSibling(ch, &nx) != 0) break;
+            ch = nx;
+        }
+    }
+    int outer = 0;
+    for (int i = 0; i < count; i++) {
+        if (!CompoundRectContained(items, count, i)) outer++;
+    }
+    if (outer >= 2) {
+        for (int i = 0; i < count; i++) {
+            if (!CompoundRectContained(items, count, i)) ArtVecPushUnique(out, items[i].art);
+        }
+    } else {
+        out->count = 0;
+    }
+    free(items);
+    return out->count;
+}
+
 static void CollectSelectedTree(AIArtHandle art, ArtVec *rasters, ArtVec *rects, int *placedCount)
 {
     if (!art) return;
@@ -891,6 +1005,25 @@ static void CollectSelectedTree(AIArtHandle art, ArtVec *rasters, ArtVec *rects,
                 }
             }
         }
+        return;
+    }
+    if (type == kCompoundPathArt) {
+        ArtVec outer = {0};
+        if (CollectCompoundOuterPaths(art, 0, &outer) >= 2) {
+            for (int i = 0; i < outer.count; i++) ArtVecPushUnique(rects, outer.items[i]);
+        } else {
+            int32_t attr = 0;
+            N.art->GetArtUserAttr(art, kArtIsClipMask, &attr);
+            if (!(attr & kArtIsClipMask) && CompoundHasClosedPath(art)) {
+                AIRealRect rb;
+                if (N.art->GetArtTransformBounds(art, NULL, kVisibleBounds | kNoStrokeBounds, &rb) == 0) {
+                    if ((rb.right - rb.left) > 0.5 && (rb.top - rb.bottom) > 0.5) {
+                        ArtVecPushUnique(rects, art);
+                    }
+                }
+            }
+        }
+        ArtVecFree(&outer);
         return;
     }
     if (type == kGroupArt) {
@@ -1161,18 +1294,67 @@ static double CalibrateRasterYSign(const AIRealMatrix *m, int w, int h, const AI
     return (errNeg <= errPos) ? -1.0 : 1.0;
 }
 
+/* 按色彩空间与位深计算位图像素通道数; 不匹配(如 16 位深)时给出明确错误并返回 -1 */
+static int ComputeRasterChannels(const AIRasterRecord *rec, int hasCS, const AIColorSpaceObj *cs, char *errOut, int errCap)
+{
+    if (errOut && errCap > 0) errOut[0] = '\0';
+    if (!rec) return -1;
+    if (rec->bitsPerPixel == 1) return 1;
+    if (rec->bitsPerPixel <= 0 || rec->bitsPerPixel > 8 * kMaxChannels || (rec->bitsPerPixel % 8) != 0) {
+        if (errOut && errCap > 0)
+            snprintf(errOut, (size_t)errCap, "暂不支持 %d 位位图无损分切，请先转为 8 位模式后重试。", (int)rec->bitsPerPixel);
+        return -1;
+    }
+    int bytesPerPixel = rec->bitsPerPixel / 8;
+    int baseCS = rec->colorSpace & ~kColorSpaceHasAlpha;
+    int alpha = (rec->colorSpace & kColorSpaceHasAlpha) ? 1 : 0;
+    int numChannels = 0;
+    if (baseCS == 4 || baseCS == 5) {
+        if (hasCS && cs && N.cs && N.cs->GetNumComponents) {
+            int32_t comps = N.cs->GetNumComponents(cs);
+            if (comps > 0 && comps <= kMaxChannels) numChannels = comps;
+        }
+        if (numChannels <= 0) numChannels = bytesPerPixel;
+        if (numChannels < bytesPerPixel && alpha && numChannels + 1 == bytesPerPixel) numChannels = bytesPerPixel;
+    } else if (baseCS == 0 || baseCS == 6) {
+        numChannels = 1 + alpha;
+    } else if (baseCS == 1 || baseCS == 3) {
+        numChannels = 3 + alpha;
+    } else if (baseCS == 2) {
+        numChannels = 4 + alpha;
+    } else {
+        numChannels = bytesPerPixel;
+    }
+    if (numChannels > kMaxChannels) {
+        if (errOut && errCap > 0) snprintf(errOut, (size_t)errCap, "位图通道数超过上限，无法无损分切。");
+        return -1;
+    }
+    if (bytesPerPixel != numChannels) {
+        if (errOut && errCap > 0)
+            snprintf(errOut, (size_t)errCap,
+                "暂不支持 %d 位深位图无损分切（%d 字节/像素，%d 通道），请先转为 8 位模式后重试。",
+                (int)rec->bitsPerPixel, bytesPerPixel, numChannels);
+        return -1;
+    }
+    return numChannels;
+}
+
 static AIErr CopyRasterRegionLossless(AIArtHandle srcArt, AIArtHandle dstArt,
                                       const AIRasterRecord *srcRec,
                                       int px0, int py0, int cropW, int cropH, int numChannels)
 {
     const int STRIP = 256;
+    int baseLeft = srcRec->bounds.left;
+    int baseTop  = srcRec->bounds.top;
+    int srcWidth = srcRec->bounds.right - baseLeft;
 
     if (srcRec->bitsPerPixel == 1) {
         /* 1-bit 位图按字节对齐读取再精确移位打包, 支持任意非 8 倍数 px0 */
         int alignedPx0 = px0 & ~7;
         int bitShift   = px0 & 7;
         int readW      = ((px0 + cropW + 7) & ~7) - alignedPx0;
-        if (alignedPx0 + readW > srcRec->bounds.right) readW = srcRec->bounds.right - alignedPx0;
+        if (alignedPx0 + readW > srcWidth) readW = srcWidth - alignedPx0;
+        if (readW <= 0) return -1;
         int srcRowBytes = (readW + 7) / 8;
         int dstRowBytes = (cropW + 7) / 8;
 
@@ -1184,7 +1366,8 @@ static AIErr CopyRasterRegionLossless(AIArtHandle srcArt, AIArtHandle dstArt,
         for (int y = 0; y < cropH && err == 0; y += STRIP) {
             int sh = (y + STRIP <= cropH) ? STRIP : (cropH - y);
 
-            AISlice sArt = { py0 + y, alignedPx0, py0 + y + sh, alignedPx0 + readW, 0, 1 };
+            AISlice sArt = { baseTop + py0 + y, baseLeft + alignedPx0,
+                             baseTop + py0 + y + sh, baseLeft + alignedPx0 + readW, 0, 1 };
             AISlice sWrk = { 0, 0, sh, readW, 0, 1 };
             AITile  tSrc;
             memset(&tSrc, 0, sizeof(tSrc));
@@ -1242,7 +1425,8 @@ static AIErr CopyRasterRegionLossless(AIArtHandle srcArt, AIArtHandle dstArt,
     AIErr err = 0;
     for (int y = 0; y < cropH && err == 0; y += STRIP) {
         int sh = (y + STRIP <= cropH) ? STRIP : (cropH - y);
-        AISlice sArt = { py0 + y, px0, py0 + y + sh, px0 + cropW, 0, numChannels };
+        AISlice sArt = { baseTop + py0 + y, baseLeft + px0,
+                         baseTop + py0 + y + sh, baseLeft + px0 + cropW, 0, numChannels };
         AISlice dArt = { y, 0, y + sh, cropW, 0, numChannels };
         AISlice sWrk = { 0, 0, sh, cropW, 0, numChannels };
         AITile  tile;
@@ -1359,11 +1543,22 @@ static void HandleSplitRun(const char *reqJson, StrBuf *out)
     /* 读取原图的色彩空间、叠印、混合模式、不透明度与样式 */
     AIColorSpaceObj srcCS = {0};
     int hasCS = (N.cs && N.raster->GetColorSpaceInfo(srcArt, &srcCS) == 0 && srcCS.fImpl != NULL);
-    int numChannels = (srcRec.bitsPerPixel == 1) ? 1 : (srcRec.bitsPerPixel / 8);
-    if (hasCS) {
-        int32_t comps = N.cs->GetNumComponents(&srcCS);
-        if (comps > 0 && comps <= kMaxChannels) numChannels = comps;
+    char channelErr[256] = {0};
+    int numChannels = ComputeRasterChannels(&srcRec, hasCS, hasCS ? &srcCS : NULL, channelErr, sizeof(channelErr));
+    if (numChannels <= 0) {
+        if (hasCS) N.cs->DeleteColorSpace(&srcCS);
+        free(usedLayers);
+        free(slots);
+        free(rlist);
+        ArtVecFree(&rasters);
+        ArtVecFree(&rects);
+        SbAppend(out, "{\"ok\":false,\"error\":");
+        SbAppendJsonStr(out, channelErr[0] ? channelErr : "无法识别位图通道格式。");
+        SbAppend(out, "}");
+        return;
     }
+    int baseCS = srcRec.colorSpace & ~kColorSpaceHasAlpha;
+    int needCSInfo = hasCS && (baseCS == 4 || baseCS == 5 || baseCS == 6);
 
     AIBoolean srcOverprint = 0;
     int hasOverprint = (N.raster->GetOverprint(srcArt, &srcOverprint) == 0);
@@ -1451,7 +1646,8 @@ static void HandleSplitRun(const char *reqJson, StrBuf *out)
             if (index < slotCount) break;
 
             AIArtHandle layerRoot = NULL;
-            if (N.art->GetFirstArtOfLayer(targetLayer, &layerRoot) == 0 && layerRoot) {
+            if (N.art->GetFirstArtOfLayer(targetLayer, &layerRoot) == 0 && layerRoot &&
+                IsArtVisibleAndUnlocked(layerRoot)) {
                 slot->layer = targetLayer;
                 slot->layerRoot = layerRoot;
                 slotCount++;
@@ -1460,7 +1656,7 @@ static void HandleSplitRun(const char *reqJson, StrBuf *out)
             slot = NULL;
             targetLayer = targetLayer == srcLayer ? NULL : srcLayer;
         }
-        if (!slot || !IsArtVisibleAndUnlocked(slot->layerRoot)) {
+        if (!slot) {
             lastErr = -1;
             break;
         }
@@ -1508,8 +1704,10 @@ static void HandleSplitRun(const char *reqJson, StrBuf *out)
             : (cropW * (srcRec.bitsPerPixel / 8));
 
         lastErr = N.raster->SetRasterInfo(dstArt, &dstRec);
-        if (lastErr == 0 && hasCS) {
-            lastErr = N.raster->SetColorSpaceInfo(dstArt, &srcCS);
+        if (lastErr == 0 && needCSInfo) {
+            /* SetColorSpaceInfo 仅用于非标准色彩空间(Separation/NChannel/Indexed)，
+               对标准色彩空间与着色灰度图返回的错误不影响后续像素搬运 */
+            (void)N.raster->SetColorSpaceInfo(dstArt, &srcCS);
         }
         if (lastErr == 0) {
             lastErr = CopyRasterRegionLossless(srcArt, dstArt, &srcRec, px0, py0, cropW, cropH, numChannels);
@@ -1527,14 +1725,16 @@ static void HandleSplitRun(const char *reqJson, StrBuf *out)
         dstMat.ty = srcMat.b * dx + srcMat.d * dy + srcMat.ty;
         lastErr = N.raster->SetRasterMatrix(dstArt, &dstMat);
 
-        /* 无损搬运专色填充/外观/透明蒙版/叠印/混合模式/不透明度 */
-        if (lastErr == 0) lastErr = N.art->TransferAttributes(srcArt, dstArt, kTransferStyle | kTransferOpacityMask);
-        if (lastErr == 0 && hasOverprint) lastErr = N.raster->SetOverprint(dstArt, srcOverprint);
-        if (lastErr == 0 && N.blend) {
-            lastErr = N.blend->SetBlendingMode(dstArt, srcBlendMode);
-            if (lastErr == 0) lastErr = N.blend->SetOpacity(dstArt, srcOpacity);
+        /* 尽力搬运专色填充/外观/透明蒙版/叠印/混合模式/不透明度(单个属性不支持不阻断分切) */
+        if (lastErr == 0) {
+            (void)N.art->TransferAttributes(srcArt, dstArt, kTransferStyle | kTransferOpacityMask);
+            if (hasOverprint && baseCS != 1) (void)N.raster->SetOverprint(dstArt, srcOverprint);
+            if (N.blend) {
+                (void)N.blend->SetBlendingMode(dstArt, srcBlendMode);
+                (void)N.blend->SetOpacity(dstArt, srcOpacity);
+            }
+            lastErr = N.art->SetArtBounds(dstArt);
         }
-        if (lastErr == 0) lastErr = N.art->SetArtBounds(dstArt);
         if (lastErr != 0) {
             N.art->DisposeArt(grp ? grp : dstArt);
             break;
@@ -1692,6 +1892,7 @@ static int ExtractSpotFromArtStyle(AIArtStyleHandle style,
                 for (int32_t i = 0; i < cnt && !found; i++) {
                     AIParserPaintField pf = NULL;
                     if (N.styleParser->GetNthPaintField(parser, i, &pf) != 0 || !pf) continue;
+                    if (!PaintFieldIsVisible(pf)) continue;
                     AIArtStylePaintDataBuf pd;
                     memset(&pd, 0, sizeof(pd));
                     if (N.styleParser->IsFill && N.styleParser->GetFill && N.styleParser->IsFill(pf)) {
@@ -1981,6 +2182,7 @@ static int MatchArtStylePaintFields(AIArtStyleHandle style, const SpotMatchCtx *
                 for (int32_t i = 0; i < cnt && !hit; i++) {
                     AIParserPaintField pf = NULL;
                     if (N.styleParser->GetNthPaintField(parser, i, &pf) != 0 || !pf) continue;
+                    if (!PaintFieldIsVisible(pf)) continue;
                     AIArtStylePaintDataBuf pd;
                     memset(&pd, 0, sizeof(pd));
                     if (matchFill && N.styleParser->IsFill && N.styleParser->GetFill && N.styleParser->IsFill(pf)) {
@@ -2251,6 +2453,7 @@ static int ArtStyleHasVisibleFill(AIArtStyleHandle style)
                 for (int32_t i = 0; i < cnt && !hasFill; i++) {
                     AIParserPaintField pf = NULL;
                     if (N.styleParser->GetNthPaintField(parser, i, &pf) != 0 || !pf) continue;
+                    if (!PaintFieldIsVisible(pf)) continue;
                     if (N.styleParser->IsFill && N.styleParser->GetFill && N.styleParser->IsFill(pf)) {
                         AIFillStyle fs;
                         AIArtStylePaintDataBuf pd;
@@ -2434,11 +2637,17 @@ static int IsPureDieCutGroupRec(AIArtHandle grp, int requireNoFill, int *foundCo
         short ct = 0;
         if (N.art->GetArtType(ch, &ct) == 0) {
             if (ct == kPathArt) {
-                AIBoolean isGuide = 0;
+                AIBoolean isGuide = 0, closed = 0;
                 N.path->GetPathGuide(ch, &isGuide);
+                N.path->GetPathClosed(ch, &closed);
                 if (!isGuide) {
-                    if (!IsClosedDieCutShape(ch, requireNoFill)) return 0;
-                    (*foundCount)++;
+                    if (!closed) {
+                        /* 刀线编组内混入开放折痕线不否决整组；带填充的开放对象仍拒绝 */
+                        if (requireNoFill && PathOrCompoundHasFill(ch)) return 0;
+                    } else {
+                        if (!IsClosedDieCutShape(ch, requireNoFill)) return 0;
+                        (*foundCount)++;
+                    }
                 }
             } else if (ct == kCompoundPathArt) {
                 if (!IsClosedDieCutShape(ch, requireNoFill)) return 0;
@@ -2462,12 +2671,26 @@ static int IsPureDieCutGroup(AIArtHandle grp, int requireNoFill)
     return IsPureDieCutGroupRec(grp, requireNoFill, &found);
 }
 
-static void ExtractDieCutsFromContainer(AIArtHandle art, int requireNoFill, ArtVec *dieCuts)
+static void ExtractDieCutsFromContainer(AIArtHandle art, int requireNoFill, ArtVec *dieCuts, ArtVec *containers)
 {
     if (!art) return;
     short type = 0;
     if (N.art->GetArtType(art, &type) != 0) return;
-    if (type == kPathArt || type == kCompoundPathArt) {
+    if (type == kPathArt) {
+        if (IsClosedDieCutShape(art, requireNoFill)) {
+            ArtVecPushUnique(dieCuts, art);
+        }
+        return;
+    }
+    if (type == kCompoundPathArt) {
+        ArtVec outer = {0};
+        if (CollectCompoundOuterPaths(art, requireNoFill, &outer) >= 2) {
+            if (containers) ArtVecPushUnique(containers, art);
+            for (int i = 0; i < outer.count; i++) ArtVecPushUnique(dieCuts, outer.items[i]);
+            ArtVecFree(&outer);
+            return;
+        }
+        ArtVecFree(&outer);
         if (IsClosedDieCutShape(art, requireNoFill)) {
             ArtVecPushUnique(dieCuts, art);
         }
@@ -2477,13 +2700,63 @@ static void ExtractDieCutsFromContainer(AIArtHandle art, int requireNoFill, ArtV
         AIArtHandle ch = NULL;
         if (N.art->GetArtFirstChild(art, &ch) == 0) {
             while (ch) {
-                ExtractDieCutsFromContainer(ch, requireNoFill, dieCuts);
+                ExtractDieCutsFromContainer(ch, requireNoFill, dieCuts, containers);
                 AIArtHandle nx = NULL;
                 if (N.art->GetArtSibling(ch, &nx) != 0) break;
                 ch = nx;
             }
         }
     }
+}
+
+static int IsDieCutCandidateArt(AIArtHandle h, int requireNoFill)
+{
+    if (!h || !IsArtVisibleAndUnlocked(h)) return 0;
+    short t = 0;
+    if (N.art->GetArtType(h, &t) != 0) return 0;
+    if (t == kPathArt) {
+        AIBoolean isGuide = 0;
+        N.path->GetPathGuide(h, &isGuide);
+        if (isGuide) return 0;
+        return IsClosedDieCutShape(h, requireNoFill);
+    }
+    if (t == kCompoundPathArt) {
+        if (IsClosedDieCutShape(h, requireNoFill)) return 1;
+        ArtVec outer = {0};
+        int multi = CollectCompoundOuterPaths(h, requireNoFill, &outer) >= 2;
+        ArtVecFree(&outer);
+        return multi;
+    }
+    if (t == kGroupArt) {
+        return IsPureDieCutGroup(h, requireNoFill);
+    }
+    return 0;
+}
+
+static int AddDieCutCandidateArt(AIArtHandle h, int requireNoFill, ArtVec *dieCuts, ArtVec *containers)
+{
+    if (!IsDieCutCandidateArt(h, requireNoFill)) return 0;
+    short t = 0;
+    if (N.art->GetArtType(h, &t) != 0) return 0;
+    if (t == kCompoundPathArt) {
+        ArtVec outer = {0};
+        if (CollectCompoundOuterPaths(h, requireNoFill, &outer) >= 2) {
+            if (containers) ArtVecPushUnique(containers, h);
+            for (int i = 0; i < outer.count; i++) ArtVecPushUnique(dieCuts, outer.items[i]);
+            ArtVecFree(&outer);
+            return 1;
+        }
+        ArtVecFree(&outer);
+        ArtVecPushUnique(dieCuts, h);
+        return 1;
+    }
+    if (t == kGroupArt) {
+        if (containers) ArtVecPushUnique(containers, h);
+        ExtractDieCutsFromContainer(h, requireNoFill, dieCuts, containers);
+        return 1;
+    }
+    ArtVecPushUnique(dieCuts, h);
+    return 1;
 }
 
 /* 按文档真实渲染堆叠顺序排序(从最顶层到最底层), 严格保持遮挡层级 */
@@ -2575,7 +2848,7 @@ static void CollectTopSelectedArts(ArtVec *out)
 }
 
 static void PartitionDieCutsAndContents(const ArtVec *topSel, const char *detectMode,
-                                        ArtVec *dieCuts, ArtVec *dieCutGroups, ArtVec *contents,
+                                        ArtVec *dieCuts, ArtVec *dieCutContainers, ArtVec *contents,
                                         const char **usedModeOut)
 {
     int forceTop = (detectMode && strcmp(detectMode, "top") == 0);
@@ -2584,37 +2857,142 @@ static void PartitionDieCutsAndContents(const ArtVec *topSel, const char *detect
     if (!forceTop) {
         for (int i = 0; i < topSel->count; i++) {
             AIArtHandle h = topSel->items[i];
-            if (IsClosedDieCutShape(h, 1)) {
-                ArtVecPushUnique(dieCuts, h);
-            } else if (IsPureDieCutGroup(h, 1)) {
-                ArtVecPushUnique(dieCutGroups, h);
-                ExtractDieCutsFromContainer(h, 1, dieCuts);
-            } else {
+            if (!AddDieCutCandidateArt(h, 1, dieCuts, dieCutContainers)) {
                 ArtVecPushUnique(contents, h);
             }
         }
         if (dieCuts->count > 0) return;
-        /* 若未找到无填充刀线且至少选中 2 个对象, 自动兜底将最顶层闭合对象或刀线组识别为刀线 */
+        /* 若未找到无填充刀线且至少选中 2 个对象, 自动兜底按图层/堆叠关系识别刀线 */
         ArtVecFree(dieCuts);
-        ArtVecFree(dieCutGroups);
+        ArtVecFree(dieCutContainers);
         ArtVecFree(contents);
     }
 
     if (topSel->count >= 2) {
-        AIArtHandle top = topSel->items[0];
-        if (IsClosedDieCutShape(top, 0)) {
+        /* 跨图层: 优先取顶层对象所在层的全部闭合刀线/刀线组/复合路径刀模 */
+        AILayerHandle layer0 = SplitArtLayer(topSel->items[0], NULL);
+        int crossLayer = 0;
+        if (layer0) {
+            for (int i = 1; i < topSel->count; i++) {
+                if (SplitArtLayer(topSel->items[i], NULL) != layer0) { crossLayer = 1; break; }
+            }
+        }
+        if (crossLayer && layer0) {
+            int layer0Cuts = 0;
+            for (int i = 0; i < topSel->count; i++) {
+                AIArtHandle h = topSel->items[i];
+                if (SplitArtLayer(h, NULL) == layer0 && AddDieCutCandidateArt(h, 0, dieCuts, dieCutContainers)) {
+                    layer0Cuts++;
+                } else {
+                    ArtVecPushUnique(contents, h);
+                }
+            }
+            if (layer0Cuts > 0 && contents->count > 0) {
+                *usedModeOut = "top";
+                return;
+            }
+            /* 顶层所在层没有可识别刀线时, 尝试其余对象全部为刀线候选的图层 */
+            AILayerHandle *layers = (AILayerHandle *)calloc((size_t)topSel->count, sizeof(*layers));
+            AILayerHandle bestLayer = NULL;
+            if (layers) {
+                int layerN = 0;
+                for (int i = 0; i < topSel->count; i++) {
+                    AILayerHandle lh = SplitArtLayer(topSel->items[i], NULL);
+                    if (!lh) continue;
+                    int seen = 0;
+                    for (int k = 0; k < layerN; k++) if (layers[k] == lh) { seen = 1; break; }
+                    if (!seen) layers[layerN++] = lh;
+                }
+                for (int k = 0; k < layerN && !bestLayer; k++) {
+                    AILayerHandle candLayer = layers[k];
+                    if (candLayer == layer0) continue;
+                    int total = 0, allCand = 1;
+                    for (int i = 0; i < topSel->count; i++) {
+                        if (SplitArtLayer(topSel->items[i], NULL) != candLayer) continue;
+                        total++;
+                        if (!IsDieCutCandidateArt(topSel->items[i], 0)) { allCand = 0; break; }
+                    }
+                    if (total > 0 && allCand) bestLayer = candLayer;
+                }
+                free(layers);
+            }
+            dieCuts->count = 0;
+            dieCutContainers->count = 0;
+            contents->count = 0;
+            if (bestLayer) {
+                for (int i = 0; i < topSel->count; i++) {
+                    AIArtHandle h = topSel->items[i];
+                    if (SplitArtLayer(h, NULL) == bestLayer) {
+                        AddDieCutCandidateArt(h, 0, dieCuts, dieCutContainers);
+                    } else {
+                        ArtVecPushUnique(contents, h);
+                    }
+                }
+                if (dieCuts->count > 0) {
+                    *usedModeOut = "top";
+                    return;
+                }
+            }
+        }
+
+        /* 同层多白框/多刀线: 按堆叠从顶到底收集互不相交的刀线候选,
+           遇到非刀线或与前序刀线相交时停止, 后续全部归入内容(至少保留 1 个内容对象)。 */
+        ArtVec scanCuts = {0}, scanContainers = {0}, scanContents = {0};
+        int stop = 0;
+        for (int i = 0; i < topSel->count; i++) {
+            AIArtHandle h = topSel->items[i];
+            if (!stop && i == topSel->count - 1 && scanContents.count == 0) {
+                ArtVecPushUnique(&scanContents, h);
+                stop = 1;
+                continue;
+            }
+            if (stop) {
+                ArtVecPushUnique(&scanContents, h);
+                continue;
+            }
+            if (!IsDieCutCandidateArt(h, 0)) {
+                ArtVecPushUnique(&scanContents, h);
+                stop = 1;
+                continue;
+            }
+            ArtVec candUnits = {0};
+            if (!AddDieCutCandidateArt(h, 0, &candUnits, NULL) || candUnits.count == 0) {
+                ArtVecFree(&candUnits);
+                ArtVecPushUnique(&scanContents, h);
+                stop = 1;
+                continue;
+            }
+            int overlap = 0;
+            for (int u = 0; u < candUnits.count && !overlap; u++) {
+                AIRealRect ub;
+                if (!GetArtVisualBounds(candUnits.items[u], &ub)) continue;
+                for (int k = 0; k < scanCuts.count && !overlap; k++) {
+                    AIRealRect kb;
+                    if (!GetArtVisualBounds(scanCuts.items[k], &kb)) continue;
+                    if (RectsIntersect(&ub, &kb)) overlap = 1;
+                }
+            }
+            ArtVecFree(&candUnits);
+            if (overlap) {
+                ArtVecPushUnique(&scanContents, h);
+                stop = 1;
+                continue;
+            }
+            AddDieCutCandidateArt(h, 0, &scanCuts, &scanContainers);
+        }
+        if (scanCuts.count > 0 && scanContents.count > 0) {
             *usedModeOut = "top";
-            ArtVecPushUnique(dieCuts, top);
-            for (int i = 1; i < topSel->count; i++) ArtVecPushUnique(contents, topSel->items[i]);
+            for (int i = 0; i < scanCuts.count; i++) ArtVecPushUnique(dieCuts, scanCuts.items[i]);
+            for (int i = 0; i < scanContainers.count; i++) ArtVecPushUnique(dieCutContainers, scanContainers.items[i]);
+            for (int i = 0; i < scanContents.count; i++) ArtVecPushUnique(contents, scanContents.items[i]);
+            ArtVecFree(&scanCuts);
+            ArtVecFree(&scanContainers);
+            ArtVecFree(&scanContents);
             return;
         }
-        if (IsPureDieCutGroup(top, 0)) {
-            *usedModeOut = "top";
-            ArtVecPushUnique(dieCutGroups, top);
-            ExtractDieCutsFromContainer(top, 0, dieCuts);
-            for (int i = 1; i < topSel->count; i++) ArtVecPushUnique(contents, topSel->items[i]);
-            return;
-        }
+        ArtVecFree(&scanCuts);
+        ArtVecFree(&scanContainers);
+        ArtVecFree(&scanContents);
     }
 
     /* 兜底无法区分时全部归入 contents 以便前端给出清晰提示 */
@@ -2662,27 +3040,30 @@ static void ClearArtPaintForMask(AIArtHandle art, const AIPathStyle *emptyStyle)
     }
 }
 
-/* 递归清理搬空后的原刀线编组, 非空组保留不动 */
-static void DisposeIfEmptyGroup(AIArtHandle grp)
+/* 递归清理搬空后的原刀线容器(编组/复合路径), 非空容器保留不动 */
+static void DisposeIfEmptyContainer(AIArtHandle container)
 {
-    if (!grp) return;
+    if (!container) return;
     short type = 0;
-    if (N.art->GetArtType(grp, &type) != 0 || type != kGroupArt) return;
-    AIArtHandle ch = NULL;
-    if (N.art->GetArtFirstChild(grp, &ch) == 0) {
-        while (ch) {
-            AIArtHandle nx = NULL;
-            N.art->GetArtSibling(ch, &nx);
-            short ct = 0;
-            if (N.art->GetArtType(ch, &ct) == 0 && ct == kGroupArt) {
-                DisposeIfEmptyGroup(ch);
+    if (N.art->GetArtType(container, &type) != 0) return;
+    if (type != kGroupArt && type != kCompoundPathArt) return;
+    if (type == kGroupArt) {
+        AIArtHandle ch = NULL;
+        if (N.art->GetArtFirstChild(container, &ch) == 0) {
+            while (ch) {
+                AIArtHandle nx = NULL;
+                N.art->GetArtSibling(ch, &nx);
+                short ct = 0;
+                if (N.art->GetArtType(ch, &ct) == 0 && (ct == kGroupArt || ct == kCompoundPathArt)) {
+                    DisposeIfEmptyContainer(ch);
+                }
+                ch = nx;
             }
-            ch = nx;
         }
     }
-    ch = NULL;
-    if (N.art->GetArtFirstChild(grp, &ch) != 0 || !ch) {
-        N.art->DisposeArt(grp);
+    AIArtHandle ch2 = NULL;
+    if (N.art->GetArtFirstChild(container, &ch2) != 0 || !ch2) {
+        N.art->DisposeArt(container);
     }
 }
 
@@ -2927,9 +3308,9 @@ static void HandleBatchMaskRun(const char *reqJson, StrBuf *out)
         created++;
     }
 
-    /* 清理已搬空的原刀线编组 */
+    /* 清理已搬空的原刀线编组/复合路径容器 */
     for (int g = 0; g < dieCutGroups.count; g++) {
-        DisposeIfEmptyGroup(dieCutGroups.items[g]);
+        DisposeIfEmptyContainer(dieCutGroups.items[g]);
     }
 
     N.match->DeselectAll();
@@ -3867,6 +4248,28 @@ static int ReduceImposeDieSlots(AIArtHandle group, const ArtVec *details, ArtVec
     return out->count > start || AppendImposeArt(out, group);
 }
 
+static int AppendImposeDieArt(AIArtHandle art, ArtVec *out)
+{
+    short type = 0;
+    if (N.art->GetArtType(art, &type) == 0 && type == kCompoundPathArt) {
+        ArtVec subs = {0};
+        if (CollectCompoundOuterPaths(art, 0, &subs) >= 2) {
+            int start = out->count;
+            for (int s = 0; s < subs.count; s++) {
+                ImposeSlot subSlot;
+                if (ReadImposeSlot(subs.items[s], &subSlot)) {
+                    if (!AppendImposeArt(out, subs.items[s])) { ArtVecFree(&subs); return 0; }
+                }
+            }
+            ArtVecFree(&subs);
+            if (out->count > start) return 1;
+            return AppendImposeArt(out, art);
+        }
+        ArtVecFree(&subs);
+    }
+    return AppendImposeArt(out, art);
+}
+
 static int CollectImposeDieGroup(AIArtHandle group, ArtVec *out)
 {
     ArtVec details = {0};
@@ -3877,7 +4280,7 @@ static int CollectImposeDieGroup(AIArtHandle group, ArtVec *out)
         if (IsImposeArtVisible(child) && !IsImposeGuide(child)) {
             int before = out->count;
             if (IsUnclippedImposeGroup(child)) ok = CollectImposeDieGroup(child, out);
-            else if (IsClosedDieCutGeometry(child, 0)) ok = AppendImposeArt(out, child);
+            else if (IsClosedDieCutGeometry(child, 0)) ok = AppendImposeDieArt(child, out);
             if (ok && out->count == before) ok = AppendImposeArt(&details, child);
         }
         AIArtHandle next = NULL;
@@ -3895,8 +4298,25 @@ static int CollectImposeDieCuts(const ArtVec *top, ArtVec *out)
         AIArtHandle art = top->items[i];
         int before = out->count;
         if (IsUnclippedImposeGroup(art) && !CollectImposeDieGroup(art, out)) return 0;
-        ImposeSlot slot;
-        if (out->count == before && ReadImposeSlot(art, &slot) && !AppendImposeArt(out, art)) return 0;
+        if (out->count == before) {
+            ImposeSlot slot;
+            int handled = 0;
+            short at = 0;
+            if (N.art->GetArtType(art, &at) == 0 && at == kCompoundPathArt) {
+                ArtVec subs = {0};
+                if (CollectCompoundOuterPaths(art, 0, &subs) >= 2) {
+                    for (int s = 0; s < subs.count; s++) {
+                        ImposeSlot subSlot;
+                        if (ReadImposeSlot(subs.items[s], &subSlot)) {
+                            if (!AppendImposeArt(out, subs.items[s])) { ArtVecFree(&subs); return 0; }
+                            handled = 1;
+                        }
+                    }
+                }
+                ArtVecFree(&subs);
+            }
+            if (!handled && ReadImposeSlot(art, &slot) && !AppendImposeArt(out, art)) return 0;
+        }
     }
     return 1;
 }

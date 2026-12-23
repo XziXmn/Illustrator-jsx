@@ -40,7 +40,7 @@
       input.dispatchEvent(new Event("change", { bubbles: true }));
     }
     function render() {
-      if (fonts === null) fonts = loadFonts();
+      if (!fonts || !fonts.length) fonts = loadFonts();
       var kw = input.value.replace(/^\s+|\s+$/g, "").toLowerCase();
       hits = [];
       if (kw) {
@@ -65,10 +65,18 @@
         })(j);
       }
       var r = input.getBoundingClientRect();
-      pop.style.left = r.left + "px";
+      var vw = window.innerWidth;
+      var vh = window.innerHeight;
+      var popW = Math.max(r.width, 200);
+      var left = Math.min(Math.max(8, r.left), Math.max(8, vw - popW - 8));
+      pop.style.left = left + "px";
       pop.style.top = (r.bottom + 2) + "px";
-      pop.style.width = Math.max(r.width, 200) + "px";
+      pop.style.width = popW + "px";
       pop.style.display = "block";
+      var popH = pop.offsetHeight;
+      if (vh - (r.bottom + 2) - 8 < popH && r.top - 2 - 8 > popH) {
+        pop.style.top = Math.max(8, r.top - 2 - popH) + "px";
+      }
     }
     input.addEventListener("input", function () { current = -1; render(); });
     input.addEventListener("focus", render);
@@ -97,7 +105,10 @@
         close();
       }
     }, true);
-    document.addEventListener("scroll", close, true);
+    document.addEventListener("scroll", function (e) {
+      if (pop.contains(e.target)) return;
+      close();
+    }, true);
   }
 
   function scan() {

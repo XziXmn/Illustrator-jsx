@@ -350,27 +350,58 @@ namespace YunLi.Core
             if (reader.IsEmptyElement) return "";
             int depth = reader.Depth;
             string value = "";
+            StringBuilder inline = null;
+            bool inValue = false;
+            bool inText = false;
+            StringBuilder valueBuf = null;
             while (reader.Read())
             {
                 if (reader.NodeType == XmlNodeType.EndElement && reader.Depth == depth && reader.LocalName == "c") break;
-                if (reader.NodeType != XmlNodeType.Element) continue;
-                if (reader.LocalName == "v")
+                if (reader.NodeType == XmlNodeType.Element)
                 {
-                    value = reader.ReadElementContentAsString();
-                    if (type == "s")
+                    if (reader.LocalName == "v")
                     {
-                        int index;
-                        if (int.TryParse(value, NumberStyles.Integer, Inv, out index) && index >= 0 && index < shared.Count)
-                            return shared[index];
-                        return "";
+                        if (!reader.IsEmptyElement)
+                        {
+                            inValue = true;
+                            valueBuf = new StringBuilder();
+                        }
                     }
-                    return value;
+                    else if (reader.LocalName == "t")
+                    {
+                        if (!reader.IsEmptyElement)
+                        {
+                            inText = true;
+                            if (inline == null) inline = new StringBuilder();
+                        }
+                    }
                 }
-                if (reader.LocalName == "t")
+                else if (reader.NodeType == XmlNodeType.Text || reader.NodeType == XmlNodeType.CDATA || reader.NodeType == XmlNodeType.SignificantWhitespace || reader.NodeType == XmlNodeType.Whitespace)
                 {
-                    return reader.ReadElementContentAsString();
+                    if (inValue && valueBuf != null) valueBuf.Append(reader.Value);
+                    else if (inText && inline != null) inline.Append(reader.Value);
+                }
+                else if (reader.NodeType == XmlNodeType.EndElement)
+                {
+                    if (reader.LocalName == "v")
+                    {
+                        inValue = false;
+                        if (valueBuf != null) value = valueBuf.ToString();
+                    }
+                    else if (reader.LocalName == "t")
+                    {
+                        inText = false;
+                    }
                 }
             }
+            if (type == "s")
+            {
+                int index;
+                if (int.TryParse(value, NumberStyles.Integer, Inv, out index) && index >= 0 && index < shared.Count)
+                    return shared[index];
+                return "";
+            }
+            if (inline != null && inline.Length > 0) return inline.ToString();
             return value;
         }
 
@@ -572,7 +603,7 @@ namespace YunLi.Core
                     case "date": value = now.ToString("yyyyMMdd", Inv); break;
                     case "time": value = now.ToString("HHmmss", Inv); break;
                     case "datetime": value = now.ToString("yyyyMMdd-HHmmss", Inv); break;
-                    case "size": value = size.Width.ToString(Inv) + "x" + size.Height.ToString(Inv) + "mm"; break;
+                    case "size": value = Math.Round(size.Width * MmPerUnit).ToString(Inv) + "x" + Math.Round(size.Height * MmPerUnit).ToString(Inv) + "mm"; break;
                     case "ext": value = ext; break;
                     case "rand": value = new Random(Guid.NewGuid().GetHashCode()).Next(1000, 9999).ToString(Inv); break;
                     default: value = "{" + token + "}"; break;
@@ -907,22 +938,50 @@ namespace YunLi.Core
             double h = target != null ? target.Value.Height : srcH;
             double sx, sy, dx, dy;
             ComputeFit(srcW, srcH, w, h, custom, out sx, out sy, out dx, out dy);
+            string fit = custom != null && Bool(custom, "enabled") ? (Json.String(custom, "fit") ?? "fit") : "fit";
+            bool stretch = fit == "stretch";
+            bool crop = fit == "crop";
             string fg = StyleColor(style, false);
             string bg = StyleColor(style, true);
+            string fontFamily = style != null ? Json.String(style, "font") : null;
+            if (string.IsNullOrEmpty(fontFamily)) fontFamily = "Arial";
             StringBuilder sb = new StringBuilder();
             sb.Append("<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n");
             sb.Append("<svg xmlns=\"http://www.w3.org/2000/svg\" viewBox=\"0 0 ").Append(F(w)).Append(' ').Append(F(h)).Append("\" width=\"").Append(F(w)).Append("\" height=\"").Append(F(h)).Append("\">\n");
+            if (crop)
+            {
+                sb.Append("<defs><clipPath id=\"bc-clip\"><rect x=\"0\" y=\"0\" width=\"").Append(F(w)).Append("\" height=\"").Append(F(h)).Append("\"/></clipPath></defs>\n");
+            }
             if (bg != null) sb.Append("<rect width=\"").Append(F(w)).Append("\" height=\"").Append(F(h)).Append("\" fill=\"").Append(bg).Append("\"/>\n");
-            sb.Append("<g fill=\"").Append(fg).Append("\" stroke=\"none\"");
-            if (sx != 1 || sy != 1 || dx != 0 || dy != 0)
-                sb.Append(" transform=\"translate(").Append(F(dx)).Append(' ').Append(F(dy)).Append(") scale(").Append(F(sx)).Append(' ').Append(F(sy)).Append(")\"");
-            sb.Append(">\n");
-            for (int i = 0; i < cells.Length; i++) AppendSvgCell(sb, cells[i]);
-            sb.Append("</g>\n</svg>\n");
+            if (crop) sb.Append("<g clip-path=\"url(#bc-clip)\">\n");
+            if (!stretch)
+            {
+                sb.Append("<g fill=\"").Append(fg).Append("\" stroke=\"none\"");
+                if (sx != 1 || sy != 1 || dx != 0 || dy != 0)
+                    sb.Append(" transform=\"translate(").Append(F(dx)).Append(' ').Append(F(dy)).Append(") scale(").Append(F(sx)).Append(' ').Append(F(sy)).Append(")\"");
+                sb.Append(">\n");
+                for (int i = 0; i < cells.Length; i++)
+                {
+                    AppendSvgCellGeometry(sb, cells[i]);
+                    AppendSvgCellText(sb, cells[i], false, 1, 1, 0, 0, fontFamily);
+                }
+                sb.Append("</g>\n");
+            }
+            else
+            {
+                sb.Append("<g fill=\"").Append(fg).Append("\" stroke=\"none\" transform=\"translate(").Append(F(dx)).Append(' ').Append(F(dy)).Append(") scale(").Append(F(sx)).Append(' ').Append(F(sy)).Append(")\">\n");
+                for (int i = 0; i < cells.Length; i++) AppendSvgCellGeometry(sb, cells[i]);
+                sb.Append("</g>\n");
+                sb.Append("<g fill=\"").Append(fg).Append("\" stroke=\"none\">\n");
+                for (int i = 0; i < cells.Length; i++) AppendSvgCellText(sb, cells[i], true, sx, sy, dx, dy, fontFamily);
+                sb.Append("</g>\n");
+            }
+            if (crop) sb.Append("</g>\n");
+            sb.Append("</svg>\n");
             File.WriteAllText(path, sb.ToString(), new UTF8Encoding(false));
         }
 
-        private static void AppendSvgCell(StringBuilder sb, object cellObj)
+        private static void AppendSvgCellGeometry(StringBuilder sb, object cellObj)
         {
             Dictionary<string, object> item = CellItem(cellObj);
             double ox = CellX(cellObj), oy = CellY(cellObj);
@@ -954,6 +1013,13 @@ namespace YunLi.Core
                 }
                 if (d.Length > 0) sb.Append("<path fill-rule=\"evenodd\" d=\"").Append(d).Append("\"/>\n");
             }
+        }
+
+        private static void AppendSvgCellText(StringBuilder sb, object cellObj, bool textTransform, double sx, double sy, double dx, double dy, string fontFamily)
+        {
+            Dictionary<string, object> item = CellItem(cellObj);
+            double ox = CellX(cellObj), oy = CellY(cellObj);
+            double minScale = Math.Min(sx, sy);
             object[] texts = ArrayOf(item, "texts");
             for (int i = 0; i < texts.Length; i++)
             {
@@ -962,11 +1028,19 @@ namespace YunLi.Core
                 string content = Json.String(t, "text") ?? "";
                 string anchor = Json.String(t, "anchor") ?? "middle";
                 double x = Num(t, "x", 0) + ox, y = Num(t, "y", 0) + oy;
+                double size = Num(t, "size", 12);
+                double gap = Num(t, "gap", 0);
+                if (textTransform)
+                {
+                    x = x * sx + dx;
+                    y = y * sy + dy;
+                    size *= minScale;
+                    gap *= minScale;
+                }
                 sb.Append("<text x=\"").Append(F(x)).Append("\" y=\"").Append(F(y)).Append("\" text-anchor=\"")
-                  .Append(anchor == "start" ? "start" : (anchor == "end" ? "end" : "middle")).Append("\" font-size=\"").Append(F(Num(t, "size", 12))).Append('"');
+                  .Append(anchor == "start" ? "start" : (anchor == "end" ? "end" : "middle")).Append("\" font-family=\"").Append(EscapeXml(fontFamily)).Append("\" font-size=\"").Append(F(size)).Append('"');
                 if (Bool(t, "bold")) sb.Append(" font-weight=\"bold\"");
                 if (Bool(t, "italic")) sb.Append(" font-style=\"italic\"");
-                double gap = Num(t, "gap", 0);
                 if (gap != 0) sb.Append(" letter-spacing=\"").Append(F(gap)).Append('"');
                 double rot = Num(t, "rotate", 0);
                 if (rot != 0) sb.Append(" transform=\"rotate(").Append(F(rot)).Append(' ').Append(F(x)).Append(' ').Append(F(y)).Append(")\"");
@@ -1037,14 +1111,20 @@ namespace YunLi.Core
                     string bg = StyleColor(style, true);
                     g.Clear(bg == null ? Color.White : ParseHex(bg, Color.White));
                 }
-                g.TranslateTransform((float)(dx * k), (float)(dy * k));
-                g.ScaleTransform((float)(sx * k), (float)(sy * k));
                 using (Brush brush = new SolidBrush(ParseHex(StyleColor(style, false), Color.Black)))
                 using (FontFamily family = ResolveFontFamily(style))
                 {
+                    GraphicsState geomState = g.Save();
+                    g.TranslateTransform((float)(dx * k), (float)(dy * k));
+                    g.ScaleTransform((float)(sx * k), (float)(sy * k));
                     for (int i = 0; i < cells.Length; i++)
                     {
-                        DrawCell(g, cells[i], brush, family);
+                        DrawCellGeometry(g, cells[i], brush);
+                    }
+                    g.Restore(geomState);
+                    for (int i = 0; i < cells.Length; i++)
+                    {
+                        DrawCellText(g, cells[i], brush, family, dx, dy, sx, sy, k);
                     }
                 }
             }
@@ -1066,7 +1146,7 @@ namespace YunLi.Core
             return new FontFamily("Arial");
         }
 
-        private static void DrawCell(Graphics g, object cellObj, Brush brush, FontFamily family)
+        private static void DrawCellGeometry(Graphics g, object cellObj, Brush brush)
         {
             Dictionary<string, object> item = CellItem(cellObj);
             double ox = CellX(cellObj), oy = CellY(cellObj);
@@ -1110,6 +1190,49 @@ namespace YunLi.Core
                     if (path.PointCount > 0) g.FillPath(brush, path);
                 }
             }
+        }
+
+        private static float MeasureTextLine(Graphics g, string content, Font font, float gap)
+        {
+            if (gap == 0f) return g.MeasureString(content, font, PointF.Empty, StringFormat.GenericTypographic).Width;
+            float total = 0f;
+            using (StringFormat sf = (StringFormat)StringFormat.GenericTypographic.Clone())
+            {
+                sf.FormatFlags |= StringFormatFlags.MeasureTrailingSpaces;
+                for (int i = 0; i < content.Length; i++)
+                {
+                    total += g.MeasureString(content.Substring(i, 1), font, PointF.Empty, sf).Width;
+                    if (i < content.Length - 1) total += gap;
+                }
+            }
+            return total;
+        }
+
+        private static void DrawTextLine(Graphics g, string content, Font font, Brush brush, float x, float y, float gap)
+        {
+            if (gap == 0f)
+            {
+                g.DrawString(content, font, brush, x, y, StringFormat.GenericTypographic);
+                return;
+            }
+            float cx = x;
+            using (StringFormat sf = (StringFormat)StringFormat.GenericTypographic.Clone())
+            {
+                sf.FormatFlags |= StringFormatFlags.MeasureTrailingSpaces;
+                for (int i = 0; i < content.Length; i++)
+                {
+                    string ch = content.Substring(i, 1);
+                    g.DrawString(ch, font, brush, cx, y, sf);
+                    cx += g.MeasureString(ch, font, PointF.Empty, sf).Width + gap;
+                }
+            }
+        }
+
+        private static void DrawCellText(Graphics g, object cellObj, Brush brush, FontFamily family, double dx, double dy, double sx, double sy, double dpiScale)
+        {
+            Dictionary<string, object> item = CellItem(cellObj);
+            double ox = CellX(cellObj), oy = CellY(cellObj);
+            double minScale = Math.Min(sx, sy);
             object[] texts = ArrayOf(item, "texts");
             for (int i = 0; i < texts.Length; i++)
             {
@@ -1117,15 +1240,17 @@ namespace YunLi.Core
                 if (t == null) continue;
                 string content = Json.String(t, "text") ?? "";
                 if (content.Length == 0) continue;
-                double size = Math.Max(4, Num(t, "size", 12));
+                double size = Math.Max(4, Num(t, "size", 12)) * minScale * dpiScale;
                 FontStyle fs = ResolveFontStyle(family, Bool(t, "bold"), Bool(t, "italic"));
                 using (Font font = new Font(family, (float)size, fs, GraphicsUnit.Pixel))
                 {
                     string anchor = Json.String(t, "anchor") ?? "middle";
                     double rot = Num(t, "rotate", 0);
                     // 锚点始终在未旋转坐标系里计算, 旋转只改变绘制方向, 不改变落点。
-                    float ax = (float)(Num(t, "x", 0) + ox), ay = (float)(Num(t, "y", 0) + oy);
-                    float width = g.MeasureString(content, font, PointF.Empty, StringFormat.GenericTypographic).Width;
+                    float ax = (float)(((Num(t, "x", 0) + ox) * sx + dx) * dpiScale);
+                    float ay = (float)(((Num(t, "y", 0) + oy) * sy + dy) * dpiScale);
+                    float gap = (float)(Num(t, "gap", 0) * minScale * dpiScale);
+                    float width = MeasureTextLine(g, content, font, gap);
                     float lx = 0f;
                     if (anchor == "middle") lx = -width / 2f;
                     else if (anchor == "end") lx = -width;
@@ -1136,12 +1261,12 @@ namespace YunLi.Core
                     {
                         g.TranslateTransform(ax, ay);
                         g.RotateTransform((float)rot);
-                        g.DrawString(content, font, brush, lx, -ascent, StringFormat.GenericTypographic);
+                        DrawTextLine(g, content, font, brush, lx, -ascent, gap);
                         g.Transform = saved;
                     }
                     else
                     {
-                        g.DrawString(content, font, brush, ax + lx, ay - ascent, StringFormat.GenericTypographic);
+                        DrawTextLine(g, content, font, brush, ax + lx, ay - ascent, gap);
                     }
                     saved.Dispose();
                 }
@@ -1305,19 +1430,32 @@ namespace YunLi.Core
         private static string BuildPdfContentCore(object[] cells, Dictionary<string, object> style, double srcW, double srcH, double pageW, double pageH, Dictionary<string, object> custom, FontFamily family)
         {
             StringBuilder sb = new StringBuilder();
+            bool k100 = style == null || (Json.String(style, "colorMode") ?? "k100") != "custom";
             string bg = StyleColor(style, true);
             if (bg != null)
             {
-                Color c = ParseHex(bg, Color.White);
-                sb.Append(F(c.R / 255.0)).Append(' ').Append(F(c.G / 255.0)).Append(' ').Append(F(c.B / 255.0)).Append(" rg\n");
-                sb.Append("0 0 ").Append(F(pageW)).Append(' ').Append(F(pageH)).Append(" re f\n");
+                if (k100)
+                {
+                    sb.Append("0 0 0 0 k\n");
+                    sb.Append("0 0 ").Append(F(pageW)).Append(' ').Append(F(pageH)).Append(" re f\n");
+                }
+                else
+                {
+                    Color c = ParseHex(bg, Color.White);
+                    sb.Append(F(c.R / 255.0)).Append(' ').Append(F(c.G / 255.0)).Append(' ').Append(F(c.B / 255.0)).Append(" rg\n");
+                    sb.Append("0 0 ").Append(F(pageW)).Append(' ').Append(F(pageH)).Append(" re f\n");
+                }
             }
-            bool k100 = style == null || (Json.String(style, "colorMode") ?? "k100") != "custom";
             if (k100) sb.Append("0 0 0 1 k\n");
             else
             {
                 Color c = ParseHex(StyleColor(style, false), Color.Black);
                 sb.Append(F(c.R / 255.0)).Append(' ').Append(F(c.G / 255.0)).Append(' ').Append(F(c.B / 255.0)).Append(" rg\n");
+            }
+            string fit = custom != null && Bool(custom, "enabled") ? (Json.String(custom, "fit") ?? "fit") : "fit";
+            if (fit == "crop")
+            {
+                sb.Append("0 0 ").Append(F(pageW)).Append(' ').Append(F(pageH)).Append(" re W n\n");
             }
 
             double scaleX, scaleY, dx, dy;
@@ -1371,8 +1509,9 @@ namespace YunLi.Core
                     double size = Num(t, "size", 12) * PtPerUnit * Math.Min(scaleX, scaleY);
                     double tx = (Num(t, "x", 0) + ox) * PtPerUnit * scaleX + dx;
                     double ty = pageH - ((Num(t, "y", 0) + oy) * PtPerUnit * scaleY + dy);
+                    double gapPt = Num(t, "gap", 0) * PtPerUnit * Math.Min(scaleX, scaleY);
                     AppendPdfText(sb, content, tx, ty, size, Json.String(t, "anchor") ?? "middle", family,
-                        Bool(t, "bold"), Bool(t, "italic"), Num(t, "rotate", 0));
+                        Bool(t, "bold"), Bool(t, "italic"), Num(t, "rotate", 0), gapPt);
                 }
             }
             return sb.ToString();
@@ -1380,7 +1519,7 @@ namespace YunLi.Core
 
         // 文字转为字形轮廓曲线, 避免 PDF 字体嵌入与中文缺字问题。
         // GDI+ 把一个闭合轮廓打平成连续点, PathTypes 低位区分 Start/Line/Bezier, 0x80 位标记子路径结束。
-        private static void AppendPdfText(StringBuilder sb, string text, double x, double y, double sizePx, string anchor, FontFamily family, bool bold, bool italic, double rotate)
+        private static void AppendPdfText(StringBuilder sb, string text, double x, double y, double sizePx, string anchor, FontFamily family, bool bold, bool italic, double rotate, double gapPt)
         {
             if (string.IsNullOrEmpty(text)) return;
             float unit = (float)Math.Max(0.5, sizePx);
@@ -1391,7 +1530,30 @@ namespace YunLi.Core
                 {
                     // 以基线为原点排版: AddString 的原点落在字形左上角, 上移一个 ascent 才能对齐基线。
                     float ascent = unit * family.GetCellAscent(fs) / Math.Max(1f, (float)family.GetEmHeight(fs));
-                    path.AddString(text, family, (int)fs, unit, new PointF(0, -ascent), StringFormat.GenericTypographic);
+                    if (gapPt == 0)
+                    {
+                        path.AddString(text, family, (int)fs, unit, new PointF(0, -ascent), StringFormat.GenericTypographic);
+                    }
+                    else
+                    {
+                        float advanceGap = (float)gapPt;
+                        using (Bitmap measureBmp = new Bitmap(1, 1))
+                        using (Graphics mg = Graphics.FromImage(measureBmp))
+                        using (Font mf = new Font(family, unit, fs, GraphicsUnit.Pixel))
+                        using (StringFormat msf = (StringFormat)StringFormat.GenericTypographic.Clone())
+                        {
+                            msf.FormatFlags |= StringFormatFlags.MeasureTrailingSpaces;
+                            float cursor = 0f;
+                            for (int ci = 0; ci < text.Length; ci++)
+                            {
+                                string ch = text.Substring(ci, 1);
+                                float cw = mg.MeasureString(ch, mf, PointF.Empty, msf).Width;
+                                if (ch != " " && ch != "\t")
+                                    path.AddString(ch, family, (int)fs, unit, new PointF(cursor, -ascent), StringFormat.GenericTypographic);
+                                cursor += cw + advanceGap;
+                            }
+                        }
+                    }
                     if (path.PointCount == 0) return;
                     // 锚点修正必须在未旋转的局部坐标系里做, 否则旋转后 width 已变成字高, 会算成水平错位。
                     RectangleF bounds = path.GetBounds();

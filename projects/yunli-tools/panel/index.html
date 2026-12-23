@@ -5,8 +5,8 @@
 <meta name="viewport" content="width=device-width,initial-scale=1">
 <meta http-equiv="Content-Security-Policy" content="default-src 'self'; img-src 'self' data:; style-src 'self'; script-src 'self' 'wasm-unsafe-eval'; worker-src 'self' blob:; connect-src 'self'; object-src 'none'">
 <title>YunLi 工具箱</title>
-<link rel="stylesheet" href="style.css?v=54">
-<link rel="stylesheet" href="font/style.css?v=51">
+<link rel="stylesheet" href="style.css?v=55">
+<link rel="stylesheet" href="font/style.css?v=52">
 <script src="js/theme-boot.js"></script>
 </head>
 <body>
@@ -667,13 +667,14 @@
                     <option value="selection">选中对象区域内</option>
                   </select>
                 </div>
-                <div class="export-param-row">
-                  <span class="param-label">列数 / 间距</span>
-                  <div class="bm-size-inputs">
-                    <input id="bc-ai-cols" value="4" inputmode="numeric" aria-label="每行列数" title="每行列数">
-                    <input id="bc-ai-gapx" value="6" inputmode="decimal" aria-label="水平间距" title="水平间距 mm">
-                    <input id="bc-ai-gapy" value="6" inputmode="decimal" aria-label="垂直间距" title="垂直间距 mm">
-                  </div>
+              </div>
+
+              <div id="bc-layout-grid-row" class="export-param-row">
+                <span class="param-label">列数 / 间距</span>
+                <div class="bm-size-inputs">
+                  <input id="bc-ai-cols" value="4" inputmode="numeric" aria-label="每行列数" title="每行列数">
+                  <input id="bc-ai-gapx" value="6" inputmode="decimal" aria-label="水平间距" title="水平间距 mm">
+                  <input id="bc-ai-gapy" value="6" inputmode="decimal" aria-label="垂直间距" title="垂直间距 mm">
                 </div>
               </div>
 
@@ -766,15 +767,15 @@
 <script src="js/bridge.js?v=51"></script>
 <script src="js/tool-bridge.js?v=51"></script>
 <script src="js/nav.js?v=51"></script>
-<script src="js/select.js?v=53"></script>
+<script src="js/select.js?v=54"></script>
 <script src="js/update.js?v=51"></script>
-<script src="js/font-loader.js?v=51"></script>
+<script src="js/font-loader.js?v=52"></script>
 <script src="js/home.js?v=51"></script>
 <script src="js/export-preview.js?v=51"></script>
-<script src="js/tools.js?v=52"></script>
+<script src="js/tools.js?v=53"></script>
 <script src="js/pdf.js?v=51"></script>
-<script src="js/spot-tools.js?v=54"></script>
+<script src="js/spot-tools.js?v=55"></script>
 <script src="js/vendor/bwip-js-min.js?v=53"></script>
-<script src="js/barcode.js?v=55"></script>
+<script src="js/barcode.js?v=56"></script>
 </body>
 </html>
