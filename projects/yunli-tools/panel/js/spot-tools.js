@@ -31,10 +31,25 @@
   });
   syncSplitControls();
 
+  var splitReqSeq = 0;
+  var spotReqSeq = 0;
+  var spotLastError = "";
+  var splitReady = false;
+  var spotReady = false;
+  var splitBusy = false;
+  var batchMaskBusy = false;
+  var spotSelectBusy = false;
+  var selTimer = null;
+  var ignoreSelUntil = 0;
+
   function refreshSplit() {
+    if (splitBusy) return Promise.resolve();
+    var seq = ++splitReqSeq;
+    splitReady = false;
     setStatus("split-status", "正在读取选区…", "");
     $("split-run").disabled = true;
     return YunLiTool.request("splitInspect").then(function (data) {
+      if (seq !== splitReqSeq || splitBusy) return;
       var rc = data.rasterCount || 0;
       var pc = data.rectCount || 0;
       var pl = data.placedCount || 0;
@@ -44,6 +59,7 @@
         var targetLayer = data.targetLayer ? "目标图层：" + data.targetLayer + " · " : "";
         $("split-meta").textContent = targetLayer + data.width + "×" + data.height + " px · 约 " + dpi + " DPI · " + (data.colorSpace || "位图") + spotInfo;
         setStatus("split-status", "已识别 1 张位图与 " + pc + " 个矩形（相交 " + (data.overlapCount || 0) + " 个）。", "ok");
+        splitReady = true;
         $("split-run").disabled = false;
       } else if (rc === 0 && pl > 0) {
         $("split-meta").textContent = "检测到 " + pl + " 个外部链接图，请先在「链接」面板中嵌入。";
@@ -56,37 +72,44 @@
         setStatus("split-status", "请同时选中 1 张嵌入位图与矩形刀线框（选中后自动识别）。", "");
       }
     }).catch(function (e) {
+      if (seq !== splitReqSeq || splitBusy) return;
+      splitReady = false;
       $("split-meta").textContent = "无法读取选区。";
       setStatus("split-status", e.message, "err");
     });
   }
 
-  var splitBusy = false;
-  var batchMaskBusy = false;
-  var spotSelectBusy = false;
-  var selTimer = null;
-  var ignoreSelUntil = 0;
-
-  $("split-refresh").addEventListener("click", refreshSplit);
+  $("split-refresh").addEventListener("click", function () {
+    if (splitBusy) return;
+    refreshSplit();
+  });
   $("split-run").addEventListener("click", function () {
-    if (this.disabled) return;
-    var pad = Number(String($("sp-pad").value).replace(/^\s+|\s+$/g, ""));
-    if (!isFinite(pad) || pad < 0 || pad !== Math.floor(pad)) {
-      setStatus("split-status", "像素余量必须是大于等于 0 的整数。", "err");
-      return;
+    if (this.disabled || splitBusy) return;
+    var applyMask = $("sp-mask").checked;
+    var pad = 0;
+    if (applyMask) {
+      var padRaw = String($("sp-pad").value).replace(/^\s+|\s+$/g, "");
+      pad = padRaw ? Number(padRaw) : NaN;
+      if (!isFinite(pad) || pad < 0 || pad > 500 || pad !== Math.floor(pad)) {
+        setStatus("split-status", "像素余量必须是 0 到 500 之间的整数。", "err");
+        return;
+      }
     }
     var btn = this;
+    var refreshBtn = $("split-refresh");
     btn.disabled = true;
+    refreshBtn.disabled = true;
     splitBusy = true;
     setStatus("split-status", "正在无损分切…", "");
     YunLiTool.request("splitRun", {
       padPx: pad,
-      applyMask: $("sp-mask").checked,
+      applyMask: applyMask,
       skipEmpty: $("sp-skip").checked,
       deleteSource: $("sp-delete").checked,
       hideSource: $("sp-hide").checked
     }).then(function (data) {
       ignoreSelUntil = Date.now() + 800;
+      if (data.deletedSource && !data.partial) splitReady = false;
       var skipText = data.skipped > 0 ? ("，跳过 " + data.skipped + " 个无重叠框") : "";
       var sec = data.elapsedMs ? ("（" + (data.elapsedMs / 1000).toFixed(2) + "s）") : "";
       var sourceText = data.deletedSource ? "，已删原图" : data.hiddenSource ? "，已隐藏原图" : "";
@@ -97,7 +120,11 @@
       $("split-meta").textContent = "图层：" + (data.layer || "原图层") + " · 原图 " + data.width + "×" + data.height + " px · " + (data.colorSpace || "位图");
     }).catch(function (e) {
       setStatus("split-status", e.message, "err");
-    }).then(function () { splitBusy = false; btn.disabled = false; });
+    }).then(function () {
+      splitBusy = false;
+      refreshBtn.disabled = false;
+      btn.disabled = !splitReady;
+    });
   });
 
   // ---- 1.5 批量蒙版 ----
@@ -496,13 +523,19 @@
   }
 
   function refreshSpotSelect(autoPick) {
+    if (spotSelectBusy) return Promise.resolve();
+    var seq = ++spotReqSeq;
+    spotLastError = "";
+    spotReady = false;
     setStatus("ss-status", "正在读取文档专色…", "");
     return YunLiTool.request("spotSelectInspect").then(function (data) {
+      if (seq !== spotReqSeq || spotSelectBusy) return;
       var spots = data.spots || [];
       lastSpotSample = data.sample || null;
       var preferred = (autoPick && lastSpotSample) ? lastSpotSample.spot : "";
       fillSpotOptions(spots, preferred);
       if (autoPick && lastSpotSample) applySample(lastSpotSample);
+      spotReady = spots.length > 0;
       if (!spots.length) {
         setStatus("ss-status", "当前文档没有专色。", "");
       } else if (lastSpotSample) {
@@ -512,14 +545,23 @@
         setStatus("ss-status", "共 " + spots.length + " 个专色（选中专色对象后自动识别）。", "");
       }
     }).catch(function (e) {
+      if (seq !== spotReqSeq || spotSelectBusy) return;
+      lastSpotSample = null;
+      spotLastError = e.message || "无法读取文档专色。";
+      spotReady = false;
       fillSpotOptions([], "");
-      setStatus("ss-status", e.message, "err");
+      setStatus("ss-status", spotLastError, "err");
     });
   }
 
-  $("ss-refresh").addEventListener("click", function () { refreshSpotSelect(true); });
+  $("ss-refresh").addEventListener("click", function () {
+    if (spotSelectBusy) return;
+    refreshSpotSelect(true);
+  });
   $("ss-pick").addEventListener("click", function () {
+    if (spotSelectBusy) return;
     refreshSpotSelect(true).then(function () {
+      if (spotLastError) return;
       if (!lastSpotSample) {
         setStatus("ss-status", "当前选中对象未包含专色，请先点选一个带专色的对象。", "err");
       }
@@ -527,9 +569,10 @@
   });
 
   $("ss-run").addEventListener("click", function () {
-    if (this.disabled) return;
+    if (this.disabled || spotSelectBusy) return;
     var spot = $("ss-spot").value;
-    var pct = Number(String($("ss-percent").value).replace(/^\s+|\s+$/g, ""));
+    var pctRaw = String($("ss-percent").value).replace(/^\s+|\s+$/g, "");
+    var pct = pctRaw ? Number(pctRaw) : NaN;
     var matchFill = $("ss-fill").checked;
     var matchStroke = $("ss-stroke").checked;
     if (!spot) { setStatus("ss-status", "请选择目标专色。", "err"); return; }
@@ -540,7 +583,11 @@
     var modeMap = { eq: "=", gt: ">", gte: "≥", lt: "<", lte: "≤" };
     var modeText = modeMap[mode] || "=";
     var btn = this;
+    var refreshBtn = $("ss-refresh");
+    var pickBtn = $("ss-pick");
     btn.disabled = true;
+    refreshBtn.disabled = true;
+    pickBtn.disabled = true;
     spotSelectBusy = true;
     setStatus("ss-status", "正在匹配对象…", "");
     YunLiTool.request("spotSelectRun", {
@@ -558,7 +605,12 @@
         : ("未找到符合条件的对象（" + spot + " " + modeText + " " + fmtPct(pct) + "%）。"), n > 0 ? "ok" : "");
     }).catch(function (e) {
       setStatus("ss-status", e.message, "err");
-    }).then(function () { spotSelectBusy = false; btn.disabled = false; });
+    }).then(function () {
+      spotSelectBusy = false;
+      refreshBtn.disabled = false;
+      pickBtn.disabled = false;
+      btn.disabled = !spotReady;
+    });
   });
 
   var imposePlacement = $("im-placement");
@@ -569,6 +621,7 @@
   var imposeState = {};
   var imposeBusy = false;
   var imposeRefreshQueued = false;
+  var imposeQueuedPayload = null;
   var imposeSelTimer = null;
   var imposeRecommendation = null;
   var imposeManual = { fill: false, empty: false, rotation: false };
@@ -907,7 +960,10 @@
 
   function requestImpose(action, payload, quiet) {
     if (imposeBusy) {
-      if (action === "imposeStatus") imposeRefreshQueued = true;
+      if (action === "imposeStatus") {
+        imposeRefreshQueued = true;
+        if (payload) imposeQueuedPayload = Object.assign({}, imposeQueuedPayload, payload);
+      }
       return;
     }
     clearTimeout(imposeSelTimer);
@@ -948,9 +1004,11 @@
     }).finally(function () {
       imposeBusy = false;
       if (imposeRefreshQueued) {
+        var queued = imposeQueuedPayload;
         imposeRefreshQueued = false;
+        imposeQueuedPayload = null;
         if (YunLiUI.route() === "impose") {
-          requestImpose("imposeStatus", null, true);
+          requestImpose("imposeStatus", queued, !queued);
           return;
         }
       }
@@ -958,8 +1016,23 @@
     });
   }
 
-  $("im-die-layer").addEventListener("change", function () { requestImpose("imposeStatus", { dieLayerId: this.value }); });
-  $("im-item-layer").addEventListener("change", function () { requestImpose("imposeStatus", { itemLayerId: this.value }); });
+  function updateSelectTitle(select) {
+    var layers = imposeState.layers || [];
+    for (var i = 0; i < layers.length; i++) {
+      if (layers[i].id === select.value) { select.title = layers[i].name; return; }
+    }
+    select.title = "";
+  }
+  $("im-die-layer").addEventListener("change", function () {
+    imposeSelected.dieLayerId = this.value;
+    updateSelectTitle(this);
+    requestImpose("imposeStatus", { dieLayerId: this.value });
+  });
+  $("im-item-layer").addEventListener("change", function () {
+    imposeSelected.itemLayerId = this.value;
+    updateSelectTitle(this);
+    requestImpose("imposeStatus", { itemLayerId: this.value });
+  });
   $("im-pick-dies").addEventListener("click", function () { requestImpose("imposePickDies"); });
   $("im-pick-items").addEventListener("click", function () { requestImpose("imposePickItems"); });
   $("im-clear-object").addEventListener("click", function () { requestImpose("imposeClearObject"); });
@@ -1006,10 +1079,13 @@
   window.addEventListener("yunli:selectionChanged", function () {
     var current = YunLiUI.route();
     if (current === "impose") {
+      if (imposeBusy) return;
       clearTimeout(imposeSelTimer);
       imposeSelTimer = setTimeout(function () {
         imposeSelTimer = null;
-        if (YunLiUI.route() === "impose") requestImpose("imposeStatus", null, true);
+        if (YunLiUI.route() === "impose" && !imposeBusy) {
+          requestImpose("imposeStatus", null, true);
+        }
       }, 180);
       return;
     }

@@ -415,6 +415,11 @@ typedef struct {
     void *pad3_21[19];                                                                     /* 3..21 */
     AIErr (*AdjustObjectAIColors)(AIArtHandle art, AIAdjustColorFunc cb, void *clientData,
                                   uint16_t controlFlags, AIBoolean *madeReplacement);      /* 22 */
+    AIErr (*GetPathStyleEx)(AIArtHandle path, AIPathStyle *style,
+                            AIBoolean *fillVisible, AIBoolean *strokeVisible);             /* 23 */
+    void *SetPathStyleEx;                                                                  /* 24 */
+    AIErr (*GetCurrentPathStyleEx)(AIPathStyle *style, AIPathStyleMap *stylemap,
+                                   AIBoolean *fillVisible, AIBoolean *strokeVisible);      /* 25 */
 } AIPathStyleSuiteMin;
 
 typedef struct {
@@ -565,6 +570,7 @@ static struct {
     AIArtStyleSuiteMin        *artStyle;
     AIArtStyleParserSuiteMin  *styleParser;
     int                        styleParserVer;
+    int                        pathStyleVer;
     AITransformArtSuiteMin    *xform;
 } N;
 
@@ -617,7 +623,19 @@ static int EnsureSuites(void)
     N.art   = (AIArtSuiteMin *)        AcquireRange("AI Art Suite", 21, 16);
     N.raster= (AIRasterSuiteMin *)     AcquireRange("AI Raster Suite", 11, 10);
     N.path  = (AIPathSuiteMin *)       AcquireRange("AI Path Suite", 13, 11);
-    N.style = (AIPathStyleSuiteMin *)  AcquireRange("AI Path Style Suite", 14, 12);
+    {
+        const void *ps = NULL;
+        N.pathStyleVer = 0;
+        for (int v = 14; v >= 13; v--) {
+            const void *s = NULL;
+            if (N.basic->AcquireSuite("AI Path Style Suite", v, &s) == 0 && s) {
+                ps = s;
+                N.pathStyleVer = v;
+                break;
+            }
+        }
+        N.style = (AIPathStyleSuiteMin *)ps;
+    }
     N.match = (AIMatchingArtSuiteMin *)AcquireRange("AI Matching Art Suite", 7, 6);
     N.mem   = (AIMdMemorySuiteMin *)   AcquireRange("AI MdMemory Suite", 3, 3);
     N.layer = (AILayerSuiteMin *)      AcquireRange("AI Layer Suite", 13, 12);
@@ -653,23 +671,29 @@ typedef struct {
     char  *buf;
     size_t len;
     size_t cap;
+    int    oom;
 } StrBuf;
 
 static void SbGrow(StrBuf *sb, size_t need)
 {
+    if (sb->oom) return;
     if (sb->len + need + 1 <= sb->cap) return;
     size_t ncap = sb->cap ? sb->cap * 2 : 1024;
-    while (ncap < sb->len + need + 1) ncap *= 2;
+    while (ncap < sb->len + need + 1) {
+        if (ncap > ((size_t)-1) / 2) { sb->oom = 1; return; }
+        ncap *= 2;
+    }
     char *nb = (char *)realloc(sb->buf, ncap);
-    if (!nb) return;
+    if (!nb) { sb->oom = 1; return; }
     sb->buf = nb;
     sb->cap = ncap;
 }
 
 static void SbAppendN(StrBuf *sb, const char *s, size_t n)
 {
+    if (sb->oom) return;
     SbGrow(sb, n);
-    if (!sb->buf) return;
+    if (sb->oom || !sb->buf || sb->len + n + 1 > sb->cap) return;
     memcpy(sb->buf + sb->len, s, n);
     sb->len += n;
     sb->buf[sb->len] = '\0';
@@ -682,12 +706,29 @@ static void SbAppend(StrBuf *sb, const char *s)
 
 static void SbAppendFmt(StrBuf *sb, const char *fmt, ...)
 {
+    if (sb->oom) return;
     char tmp[256];
-    va_list ap;
+    va_list ap, ap2;
     va_start(ap, fmt);
+    va_copy(ap2, ap);
     int n = vsnprintf(tmp, sizeof(tmp), fmt, ap);
     va_end(ap);
-    if (n > 0) SbAppendN(sb, tmp, (size_t)(n < (int)sizeof(tmp) ? n : (int)sizeof(tmp) - 1));
+    if (n <= 0) { va_end(ap2); return; }
+    if (n < (int)sizeof(tmp)) {
+        va_end(ap2);
+        SbAppendN(sb, tmp, (size_t)n);
+        return;
+    }
+    char *dyn = (char *)malloc((size_t)n + 1);
+    if (!dyn) {
+        va_end(ap2);
+        sb->oom = 1;
+        return;
+    }
+    int n2 = vsnprintf(dyn, (size_t)n + 1, fmt, ap2);
+    va_end(ap2);
+    if (n2 > 0) SbAppendN(sb, dyn, (size_t)(n2 < n ? n2 : n));
+    free(dyn);
 }
 
 static void SbAppendJsonStr(StrBuf *sb, const char *utf8)
@@ -717,9 +758,30 @@ static int UStrToUtf8(const UStr *u, char *out, int outCap)
     size_t wlen = N.ustr->UTF_16(u, &wptr);
     if (!wptr || wlen == 0) return 0;
     int n = WideCharToMultiByte(CP_UTF8, 0, (const wchar_t *)wptr, (int)wlen, out, outCap - 1, NULL, NULL);
-    if (n < 0) n = 0;
-    out[n] = '\0';
-    return n;
+    if (n > 0) {
+        out[n] = '\0';
+        return n;
+    }
+    if (GetLastError() == ERROR_INSUFFICIENT_BUFFER) {
+        int fullLen = WideCharToMultiByte(CP_UTF8, 0, (const wchar_t *)wptr, (int)wlen, NULL, 0, NULL, NULL);
+        if (fullLen > 0) {
+            char *tmp = (char *)malloc((size_t)fullLen + 1);
+            if (tmp) {
+                int got = WideCharToMultiByte(CP_UTF8, 0, (const wchar_t *)wptr, (int)wlen, tmp, fullLen, NULL, NULL);
+                if (got > 0) {
+                    int copyLen = got < outCap - 1 ? got : outCap - 1;
+                    while (copyLen > 0 && ((unsigned char)tmp[copyLen] & 0xC0) == 0x80) copyLen--;
+                    memcpy(out, tmp, (size_t)copyLen);
+                    out[copyLen] = '\0';
+                    free(tmp);
+                    return copyLen;
+                }
+                free(tmp);
+            }
+        }
+    }
+    out[0] = '\0';
+    return 0;
 }
 
 static int Utf8ToUStr(const char *utf8, UStr *out)
@@ -753,14 +815,15 @@ static char *ReadFileUtf8(const wchar_t *path)
     return buf;
 }
 
-static void WriteFileUtf8(const wchar_t *path, const char *data, size_t len)
+static int WriteFileUtf8(const wchar_t *path, const char *data, size_t len)
 {
     HANDLE h = CreateFileW(path, GENERIC_WRITE, 0, NULL, CREATE_ALWAYS,
                            FILE_ATTRIBUTE_NORMAL, NULL);
-    if (h == INVALID_HANDLE_VALUE) return;
+    if (h == INVALID_HANDLE_VALUE) return 0;
     DWORD wr = 0;
-    WriteFile(h, data, (DWORD)len, &wr, NULL);
+    BOOL ok = WriteFile(h, data, (DWORD)len, &wr, NULL) && wr == (DWORD)len;
     CloseHandle(h);
+    return ok ? 1 : 0;
 }
 
 /* 极简 JSON 字段提取(请求固定由 YunLiCore.exe 序列化为平面 JSON) */
@@ -784,32 +847,51 @@ static const char *JsonFindKey(const char *json, const char *key)
 
 static int JsonGetStr(const char *json, const char *key, char *out, int cap)
 {
-    out[0] = '\0';
+    if (!out || cap <= 0) return 0;
     const char *p = JsonFindKey(json, key);
     if (!p || *p != '"') return 0;
     p++;
+    char *tmp = (char *)malloc((size_t)cap);
+    if (!tmp) return 0;
     int oi = 0;
     while (*p && *p != '"' && oi + 4 < cap) {
         if (*p == '\\' && p[1]) {
             p++;
-            if (*p == 'n') out[oi++] = '\n';
-            else if (*p == 'r') out[oi++] = '\r';
-            else if (*p == 't') out[oi++] = '\t';
+            if (*p == 'n') tmp[oi++] = '\n';
+            else if (*p == 'r') tmp[oi++] = '\r';
+            else if (*p == 't') tmp[oi++] = '\t';
             else if (*p == 'u' && p[1] && p[2] && p[3] && p[4]) {
                 char hex[5] = { p[1], p[2], p[3], p[4], 0 };
                 wchar_t wc = (wchar_t)strtoul(hex, NULL, 16);
-                int n = WideCharToMultiByte(CP_UTF8, 0, &wc, 1, out + oi, cap - oi - 1, NULL, NULL);
-                if (n > 0) oi += n;
                 p += 4;
+                if (wc >= 0xD800 && wc <= 0xDBFF &&
+                    p[1] == '\\' && p[2] == 'u' && p[3] && p[4] && p[5] && p[6]) {
+                    char hex2[5] = { p[3], p[4], p[5], p[6], 0 };
+                    wchar_t wc2 = (wchar_t)strtoul(hex2, NULL, 16);
+                    if (wc2 >= 0xDC00 && wc2 <= 0xDFFF) {
+                        wchar_t pair[2] = { wc, wc2 };
+                        int n = WideCharToMultiByte(CP_UTF8, 0, pair, 2, tmp + oi, cap - oi - 1, NULL, NULL);
+                        if (n > 0) oi += n;
+                        p += 6;
+                    } else {
+                        int n = WideCharToMultiByte(CP_UTF8, 0, &wc, 1, tmp + oi, cap - oi - 1, NULL, NULL);
+                        if (n > 0) oi += n;
+                    }
+                } else {
+                    int n = WideCharToMultiByte(CP_UTF8, 0, &wc, 1, tmp + oi, cap - oi - 1, NULL, NULL);
+                    if (n > 0) oi += n;
+                }
             } else {
-                out[oi++] = *p;
+                tmp[oi++] = *p;
             }
             p++;
         } else {
-            out[oi++] = *p++;
+            tmp[oi++] = *p++;
         }
     }
-    out[oi] = '\0';
+    tmp[oi] = '\0';
+    memcpy(out, tmp, (size_t)oi + 1);
+    free(tmp);
     return 1;
 }
 
@@ -894,9 +976,15 @@ typedef struct {
     AIRealRect  bounds;
 } CompoundChildRect;
 
-static int IsCompoundChildClosedPath(AIArtHandle ch, int requireNoFill)
+static int IsCompoundChildClosedPath(AIArtHandle ch, int requireNoFill, int allowLocked)
 {
-    if (!ch || !IsArtVisibleAndUnlocked(ch)) return 0;
+    if (!ch) return 0;
+    if (allowLocked) {
+        int32_t attr = 0;
+        if (N.art->GetArtUserAttr(ch, kArtHidden, &attr) == 0 && (attr & kArtHidden)) return 0;
+    } else {
+        if (!IsArtVisibleAndUnlocked(ch)) return 0;
+    }
     short t = 0;
     if (N.art->GetArtType(ch, &t) != 0 || t != kPathArt) return 0;
     int32_t attr = 0;
@@ -926,14 +1014,19 @@ static int CompoundRectContained(const CompoundChildRect *items, int count, int 
 }
 
 /* 从复合路径中拆出独立外轮廓刀线(例如整版多格刀模); 少于 2 个外框时返回 0 并清空 out */
-static int CollectCompoundOuterPaths(AIArtHandle cp, int requireNoFill, ArtVec *out)
+static int CollectCompoundOuterPaths(AIArtHandle cp, int requireNoFill, int allowLocked, ArtVec *out)
 {
     if (!out) return 0;
     out->count = 0;
     if (!cp) return 0;
     short t = 0;
     if (N.art->GetArtType(cp, &t) != 0 || t != kCompoundPathArt) return 0;
-    if (!IsArtVisibleAndUnlocked(cp)) return 0;
+    if (allowLocked) {
+        int32_t attr = 0;
+        if (N.art->GetArtUserAttr(cp, kArtHidden, &attr) == 0 && (attr & kArtHidden)) return 0;
+    } else {
+        if (!IsArtVisibleAndUnlocked(cp)) return 0;
+    }
     if (requireNoFill && PathOrCompoundHasFill(cp)) return 0;
 
     CompoundChildRect *items = NULL;
@@ -941,7 +1034,7 @@ static int CollectCompoundOuterPaths(AIArtHandle cp, int requireNoFill, ArtVec *
     AIArtHandle ch = NULL;
     if (N.art->GetArtFirstChild(cp, &ch) == 0) {
         while (ch) {
-            if (IsCompoundChildClosedPath(ch, requireNoFill)) {
+            if (IsCompoundChildClosedPath(ch, requireNoFill, allowLocked)) {
                 AIRealRect rb;
                 if (N.art->GetArtTransformBounds(ch, NULL, kVisibleBounds | kNoStrokeBounds, &rb) == 0 &&
                     (rb.right - rb.left) > 0.5 && (rb.top - rb.bottom) > 0.5) {
@@ -979,7 +1072,7 @@ static int CollectCompoundOuterPaths(AIArtHandle cp, int requireNoFill, ArtVec *
 
 static void CollectSelectedTree(AIArtHandle art, ArtVec *rasters, ArtVec *rects, int *placedCount)
 {
-    if (!art) return;
+    if (!art || !IsArtVisibleAndUnlocked(art)) return;
     short type = 0;
     if (N.art->GetArtType(art, &type) != 0) return;
 
@@ -1009,7 +1102,7 @@ static void CollectSelectedTree(AIArtHandle art, ArtVec *rasters, ArtVec *rects,
     }
     if (type == kCompoundPathArt) {
         ArtVec outer = {0};
-        if (CollectCompoundOuterPaths(art, 0, &outer) >= 2) {
+        if (CollectCompoundOuterPaths(art, 0, 0, &outer) >= 2) {
             for (int i = 0; i < outer.count; i++) ArtVecPushUnique(rects, outer.items[i]);
         } else {
             int32_t attr = 0;
@@ -1083,15 +1176,20 @@ static void GetRasterSpotInfo(AIArtHandle raster, char *spotOut, int spotCap, do
     AIBoolean hasAdv = 0;
     memset(&st, 0, sizeof(st));
     if (N.style->GetPathStyle(raster, &st, &hasAdv) == 0 && st.fillPaint && st.fill.color.kind == kCustomColor && st.fill.color.c.c.color) {
-        UStr uname = {0};
-        if (N.cc->GetCustomColorName(st.fill.color.c.c.color, &uname) == 0) {
-            UStrToUtf8(&uname, spotOut, spotCap);
-            N.ustr->Destroy(&uname);
+        AICustomColor cc;
+        memset(&cc, 0, sizeof(cc));
+        if (N.cc->GetCustomColor(st.fill.color.c.c.color, &cc) == 0 &&
+            (cc.flag & kCustomSpotColor) && !(cc.flag & kCustomRegistrationColor)) {
+            UStr uname = {0};
+            if (N.cc->GetCustomColorName(st.fill.color.c.c.color, &uname) == 0) {
+                UStrToUtf8(&uname, spotOut, spotCap);
+                N.ustr->Destroy(&uname);
+            }
+            *tintOut = (1.0 - st.fill.color.c.c.tint) * 100.0;
+            if (*tintOut < 0.0) *tintOut = 0.0;
+            if (*tintOut > 100.0) *tintOut = 100.0;
+            if (spotOut[0]) return;
         }
-        *tintOut = (1.0 - st.fill.color.c.c.tint) * 100.0;
-        if (*tintOut < 0.0) *tintOut = 0.0;
-        if (*tintOut > 100.0) *tintOut = 100.0;
-        if (spotOut[0]) return;
     }
 
     if (N.cs) {
@@ -1394,6 +1492,9 @@ static AIErr CopyRasterRegionLossless(AIArtHandle srcArt, AIArtHandle dstArt,
                         dr[b] = (uint8_t)(hi | lo);
                     }
                 }
+                if ((cropW & 7) != 0 && dstRowBytes > 0) {
+                    dr[dstRowBytes - 1] &= (uint8_t)(0xFFu << (8 - (cropW & 7)));
+                }
             }
 
             AISlice dArt = { y, 0, y + sh, cropW, 0, 1 };
@@ -1496,7 +1597,8 @@ static void HandleSplitRun(const char *reqJson, StrBuf *out)
     memset(&srcBounds, 0, sizeof(srcBounds));
     if (N.raster->GetRasterInfo(srcArt, &srcRec) != 0 ||
         N.raster->GetRasterMatrix(srcArt, &srcMat) != 0 ||
-        N.art->GetArtBounds(srcArt, &srcBounds) != 0) {
+        (N.art->GetArtTransformBounds(srcArt, NULL, kVisibleBounds | kNoStrokeBounds, &srcBounds) != 0 &&
+         N.art->GetArtBounds(srcArt, &srcBounds) != 0)) {
         SbAppend(out, "{\"ok\":false,\"error\":\"无法读取原位图信息。\"}");
         ArtVecFree(&rasters); ArtVecFree(&rects);
         return;
@@ -1695,6 +1797,7 @@ static void HandleSplitRun(const char *reqJson, StrBuf *out)
         }
 
         AIRasterRecord dstRec = srcRec;
+        dstRec.flags = (uint16_t)(srcRec.flags & (0x0002 | 0x0004 | 0x0008)); /* 仅保留 Mask/Invert/GraySubtractive */
         dstRec.bounds.left   = 0;
         dstRec.bounds.top    = 0;
         dstRec.bounds.right  = cropW;
@@ -1705,9 +1808,8 @@ static void HandleSplitRun(const char *reqJson, StrBuf *out)
 
         lastErr = N.raster->SetRasterInfo(dstArt, &dstRec);
         if (lastErr == 0 && needCSInfo) {
-            /* SetColorSpaceInfo 仅用于非标准色彩空间(Separation/NChannel/Indexed)，
-               对标准色彩空间与着色灰度图返回的错误不影响后续像素搬运 */
-            (void)N.raster->SetColorSpaceInfo(dstArt, &srcCS);
+            /* 非标准色彩空间(Separation/NChannel/Indexed)必须保留调色板/专色通道表，失败则中止且绝不删原图 */
+            lastErr = N.raster->SetColorSpaceInfo(dstArt, &srcCS);
         }
         if (lastErr == 0) {
             lastErr = CopyRasterRegionLossless(srcArt, dstArt, &srcRec, px0, py0, cropW, cropH, numChannels);
@@ -1909,9 +2011,10 @@ static int ExtractSpotFromArtStyle(AIArtStyleHandle style,
                         }
                     }
                 }
+                N.styleParser->DisposeParser(parser);
+                return found;
             }
             N.styleParser->DisposeParser(parser);
-            if (found) return 1;
         }
     }
     if (N.artStyle && N.artStyle->GetPaintAttributes) {
@@ -1963,7 +2066,8 @@ static int ExtractArtSpotSample(AIArtHandle art, char *spotOut, int spotCap, dou
         AIArtHandle ch = NULL;
         if (N.art->GetArtFirstChild(art, &ch) == 0) {
             while (ch) {
-                if (ExtractArtSpotSample(ch, spotOut, spotCap, pctOut, whereOut)) return 1;
+                if (IsArtVisibleAndUnlocked(ch) &&
+                    ExtractArtSpotSample(ch, spotOut, spotCap, pctOut, whereOut)) return 1;
                 AIArtHandle nx = NULL;
                 if (N.art->GetArtSibling(ch, &nx) != 0) break;
                 ch = nx;
@@ -1989,9 +2093,17 @@ static int ExtractArtSpotSample(AIArtHandle art, char *spotOut, int spotCap, dou
     }
 
     AIPathStyle st;
-    AIBoolean hasAdv = 0;
+    AIBoolean hasAdv = 0, fillVis = 1, strokeVis = 1;
     memset(&st, 0, sizeof(st));
-    if (N.style->GetPathStyle(art, &st, &hasAdv) == 0) {
+    int gotStyle = 0;
+    if (N.pathStyleVer >= 13 && N.style->GetPathStyleEx) {
+        gotStyle = (N.style->GetPathStyleEx(art, &st, &fillVis, &strokeVis) == 0);
+    } else if (N.style->GetPathStyle) {
+        gotStyle = (N.style->GetPathStyle(art, &st, &hasAdv) == 0);
+    }
+    if (gotStyle) {
+        if (!fillVis) st.fillPaint = 0;
+        if (!strokeVis) st.strokePaint = 0;
         if (ExtractSpotFromPathStyle(&st, NULL, spotOut, spotCap, pctOut, whereOut)) return 1;
     }
 
@@ -2060,13 +2172,21 @@ static void HandleSpotSelectInspect(StrBuf *out)
     const char *sampleWhere = "";
     int hasSample = 0;
     if (N.match->GetSelectedArt(&sel, &selCount) == 0 && sel) {
-        if (selCount > 0 && N.style && N.style->GetCurrentPathStyle) {
+        if (selCount > 0 && N.style && (N.style->GetCurrentPathStyleEx || N.style->GetCurrentPathStyle)) {
             union { AIPathStyle s; unsigned char pad[1024]; } curSt;
             union { AIPathStyleMap m; unsigned char pad[512]; } curMap;
-            AIBoolean hasAdv = 0;
+            AIBoolean hasAdv = 0, fillVis = 1, strokeVis = 1;
             memset(&curSt, 0, sizeof(curSt));
             memset(&curMap, 0, sizeof(curMap));
-            if (N.style->GetCurrentPathStyle(&curSt.s, &curMap.m, NULL, &hasAdv) == 0) {
+            int gotCur = 0;
+            if (N.pathStyleVer >= 13 && N.style->GetCurrentPathStyleEx) {
+                gotCur = (N.style->GetCurrentPathStyleEx(&curSt.s, &curMap.m, &fillVis, &strokeVis) == 0);
+            } else if (N.style->GetCurrentPathStyle) {
+                gotCur = (N.style->GetCurrentPathStyle(&curSt.s, &curMap.m, NULL, &hasAdv) == 0);
+            }
+            if (gotCur) {
+                if (!fillVis) curSt.s.fillPaint = 0;
+                if (!strokeVis) curSt.s.strokePaint = 0;
                 hasSample = ExtractSpotFromPathStyle(&curSt.s, &curMap.m, sampleSpot, sizeof(sampleSpot), &samplePct, &sampleWhere);
             }
         }
@@ -2156,28 +2276,57 @@ static int MatchArtByColors(AIArtHandle art, const SpotMatchCtx *baseCtx, int ma
 
 static int MatchPathStyleDirect(AIArtHandle art, const SpotMatchCtx *ctx, int matchFill, int matchStroke)
 {
-    if (!N.style || !N.style->GetPathStyle) return 0;
+    if (!N.style) return 0;
     AIPathStyle st;
-    AIBoolean hasAdv = 0;
+    AIBoolean hasAdv = 0, fillVis = 1, strokeVis = 1;
     memset(&st, 0, sizeof(st));
-    if (N.style->GetPathStyle(art, &st, &hasAdv) != 0) return 0;
-    if (matchFill && st.fillPaint && MatchColorSpot(&st.fill.color, ctx)) return 1;
-    if (matchStroke && st.strokePaint && MatchColorSpot(&st.stroke.color, ctx)) return 1;
+    if (N.pathStyleVer >= 13 && N.style->GetPathStyleEx) {
+        if (N.style->GetPathStyleEx(art, &st, &fillVis, &strokeVis) != 0) return 0;
+    } else if (N.style->GetPathStyle) {
+        if (N.style->GetPathStyle(art, &st, &hasAdv) != 0) return 0;
+    } else {
+        return 0;
+    }
+    if (matchFill && fillVis && st.fillPaint && MatchColorSpot(&st.fill.color, ctx)) return 1;
+    if (matchStroke && strokeVis && st.strokePaint && MatchColorSpot(&st.stroke.color, ctx)) return 1;
     return 0;
 }
 
-/* 遍历对象自身 AIArtStyle 的全部外观填充/描边层(支持 ActiveStyle / 多填多描 / Conduit Filter 编组) */
-static int MatchArtStylePaintFields(AIArtStyleHandle style, const SpotMatchCtx *ctx, int matchFill, int matchStroke)
+static int MatchRasterSpotChannels(AIArtHandle raster, const SpotMatchCtx *ctx)
 {
-    if (!style) return 0;
+    if (!N.cs || !N.raster || !N.raster->GetColorSpaceInfo) return 0;
+    if (!MatchPercent(100.0, ctx->targetPct, ctx->mode, ctx->tol)) return 0;
+    AIColorSpaceObj csObj = {0};
+    int matched = 0;
+    if (N.raster->GetColorSpaceInfo(raster, &csObj) == 0 && csObj.fImpl) {
+        int32_t nc = N.cs->GetNumColorComponents(&csObj);
+        for (int32_t i = 0; i < nc && !matched; i++) {
+            UStr cname = {0};
+            if (N.cs->GetNthColorant(&csObj, i, &cname) == 0) {
+                char buf[256];
+                UStrToUtf8(&cname, buf, sizeof(buf));
+                N.ustr->Destroy(&cname);
+                if (buf[0] && strcmp(buf, ctx->spotName) == 0) matched = 1;
+            }
+        }
+        N.cs->DeleteColorSpace(&csObj);
+    }
+    return matched;
+}
+
+/* 遍历对象自身 AIArtStyle 的全部外观填充/描边层(支持 ActiveStyle / 多填多描 / Conduit Filter 编组)
+   返回: 1=命中, 0=已成功解析并按可见性确认未命中, -1=无法解析(调用方可回退) */
+static int MatchArtStylePaintFieldsEx(AIArtStyleHandle style, const SpotMatchCtx *ctx, int matchFill, int matchStroke)
+{
+    if (!style) return -1;
     if (N.styleParser && N.styleParser->NewParser && N.styleParser->ParseStyle &&
         N.styleParser->CountPaintFields && N.styleParser->GetNthPaintField &&
         N.styleParser->DisposeParser) {
         AIStyleParser parser = NULL;
         if (N.styleParser->NewParser(&parser) == 0 && parser) {
-            int hit = 0;
             if (N.styleParser->ParseStyle(parser, style) == 0 &&
                 (!N.styleParser->IsStyleParseable || N.styleParser->IsStyleParseable(parser))) {
+                int hit = 0;
                 int32_t cnt = N.styleParser->CountPaintFields(parser);
                 for (int32_t i = 0; i < cnt && !hit; i++) {
                     AIParserPaintField pf = NULL;
@@ -2199,9 +2348,10 @@ static int MatchArtStylePaintFields(AIArtStyleHandle style, const SpotMatchCtx *
                         }
                     }
                 }
+                N.styleParser->DisposeParser(parser);
+                return hit;
             }
             N.styleParser->DisposeParser(parser);
-            if (hit) return 1;
         }
     }
     if (N.artStyle && N.artStyle->GetPaintAttributes) {
@@ -2214,15 +2364,25 @@ static int MatchArtStylePaintFields(AIArtStyleHandle style, const SpotMatchCtx *
             if (matchStroke && st.strokePaint && MatchColorSpot(&st.stroke.color, ctx)) return 1;
         }
     }
-    return 0;
+    return -1;
+}
+
+static int MatchArtStylePaintFields(AIArtStyleHandle style, const SpotMatchCtx *ctx, int matchFill, int matchStroke)
+{
+    return MatchArtStylePaintFieldsEx(style, ctx, matchFill, matchStroke) == 1 ? 1 : 0;
+}
+
+static int MatchArtOwnStyleEx(AIArtHandle art, const SpotMatchCtx *ctx, int matchFill, int matchStroke)
+{
+    if (!N.artStyle || !N.artStyle->GetArtStyle) return -1;
+    AIArtStyleHandle style = NULL;
+    if (N.artStyle->GetArtStyle(art, &style) != 0 || !style) return -1;
+    return MatchArtStylePaintFieldsEx(style, ctx, matchFill, matchStroke);
 }
 
 static int MatchArtOwnStyle(AIArtHandle art, const SpotMatchCtx *ctx, int matchFill, int matchStroke)
 {
-    if (!N.artStyle || !N.artStyle->GetArtStyle) return 0;
-    AIArtStyleHandle style = NULL;
-    if (N.artStyle->GetArtStyle(art, &style) != 0 || !style) return 0;
-    return MatchArtStylePaintFields(style, ctx, matchFill, matchStroke);
+    return MatchArtOwnStyleEx(art, ctx, matchFill, matchStroke) == 1 ? 1 : 0;
 }
 
 static AIArtHandle GetTopmostCompoundAncestor(AIArtHandle art)
@@ -2271,15 +2431,18 @@ static int MatchCompoundChildren(AIArtHandle container, const SpotMatchCtx *ctx,
     AIArtHandle ch = NULL;
     if (N.art->GetArtFirstChild(container, &ch) != 0) return 0;
     while (ch) {
-        short t = 0;
-        if (N.art->GetArtType(ch, &t) == 0) {
-            if (t == kPathArt) {
-                if (MatchPathStyleDirect(ch, ctx, matchFill, matchStroke)) return 1;
-                if (MatchArtOwnStyle(ch, ctx, matchFill, matchStroke)) return 1;
-                if (MatchArtByColors(ch, ctx, matchFill, matchStroke)) return 1;
-            } else if (t == kGroupArt || t == kCompoundPathArt) {
-                if (MatchArtOwnStyle(ch, ctx, matchFill, matchStroke)) return 1;
-                if (MatchCompoundChildren(ch, ctx, matchFill, matchStroke)) return 1;
+        if (IsArtVisibleAndUnlocked(ch)) {
+            short t = 0;
+            if (N.art->GetArtType(ch, &t) == 0) {
+                if (t == kPathArt) {
+                    if (MatchPathStyleDirect(ch, ctx, matchFill, matchStroke)) return 1;
+                    int own = MatchArtOwnStyleEx(ch, ctx, matchFill, matchStroke);
+                    if (own == 1) return 1;
+                    if (own < 0 && MatchArtByColors(ch, ctx, matchFill, matchStroke)) return 1;
+                } else if (t == kGroupArt || t == kCompoundPathArt) {
+                    if (MatchArtOwnStyle(ch, ctx, matchFill, matchStroke)) return 1;
+                    if (MatchCompoundChildren(ch, ctx, matchFill, matchStroke)) return 1;
+                }
             }
         }
         AIArtHandle nx = NULL;
@@ -2386,26 +2549,28 @@ static void HandleSpotSelectRun(const char *reqJson, StrBuf *out)
 
             int hit = 0;
             if (type == kPathArt) {
-                /* 同时覆盖独立路径与复合路径子路径(若为复合路径子路径, 命中后统一收敛到最外层复合路径并去重) */
+                /* 优先走支持可见性的 styleParser 与 GetPathStyleEx；仅当样式不可解析时才回退 AdjustObjectAIColors */
                 hit = MatchPathStyleDirect(art, &baseCtx, matchFill, matchStroke);
-                if (!hit) hit = MatchArtOwnStyle(art, &baseCtx, matchFill, matchStroke);
-                if (!hit) hit = MatchArtByColors(art, &baseCtx, matchFill, matchStroke);
+                if (!hit) {
+                    int own = MatchArtOwnStyleEx(art, &baseCtx, matchFill, matchStroke);
+                    if (own == 1) hit = 1;
+                    else if (own < 0) hit = MatchArtByColors(art, &baseCtx, matchFill, matchStroke);
+                }
             } else if (type == kCompoundPathArt) {
-                hit = MatchArtOwnStyle(art, &baseCtx, matchFill, matchStroke);
+                int own = MatchArtOwnStyleEx(art, &baseCtx, matchFill, matchStroke);
+                hit = (own == 1);
                 if (!hit) hit = MatchPathStyleDirect(art, &baseCtx, matchFill, matchStroke);
                 if (!hit) hit = MatchCompoundChildren(art, &baseCtx, matchFill, matchStroke);
-                if (!hit) hit = MatchArtByColors(art, &baseCtx, matchFill, matchStroke);
+                if (!hit && own < 0) hit = MatchArtByColors(art, &baseCtx, matchFill, matchStroke);
             } else if (type == kRasterArt) {
                 hit = MatchPathStyleDirect(art, &baseCtx, matchFill, matchStroke);
-                if (!hit) hit = MatchArtOwnStyle(art, &baseCtx, matchFill, matchStroke);
-                if (!hit) hit = MatchArtByColors(art, &baseCtx, matchFill, matchStroke);
+                if (!hit) {
+                    int own = MatchArtOwnStyleEx(art, &baseCtx, matchFill, matchStroke);
+                    if (own == 1) hit = 1;
+                    else if (own < 0) hit = MatchArtByColors(art, &baseCtx, matchFill, matchStroke);
+                }
                 if (!hit && matchFill) {
-                    char rSpot[256];
-                    double rTint = 100.0;
-                    GetRasterSpotInfo(art, rSpot, sizeof(rSpot), &rTint);
-                    if (rSpot[0] && strcmp(rSpot, spotName) == 0 && MatchPercent(rTint, targetPct, mode, tol)) {
-                        hit = 1;
-                    }
+                    hit = MatchRasterSpotChannels(art, &baseCtx);
                 }
             } else if (type == kTextFrameArt || type == kMeshArt || type == kPluginArt ||
                        type == kSymbolArt || type == kPlacedArt || type >= 14) {
@@ -2535,6 +2700,8 @@ static int CompoundHasClosedPath(AIArtHandle art)
     }
     return 0;
 }
+
+static int GetArtEffectiveBounds(AIArtHandle art, AIRealRect *out);
 
 static int GetArtVisualBounds(AIArtHandle art, AIRealRect *out)
 {
@@ -2684,7 +2851,7 @@ static void ExtractDieCutsFromContainer(AIArtHandle art, int requireNoFill, ArtV
     }
     if (type == kCompoundPathArt) {
         ArtVec outer = {0};
-        if (CollectCompoundOuterPaths(art, requireNoFill, &outer) >= 2) {
+        if (CollectCompoundOuterPaths(art, requireNoFill, 0, &outer) >= 2) {
             if (containers) ArtVecPushUnique(containers, art);
             for (int i = 0; i < outer.count; i++) ArtVecPushUnique(dieCuts, outer.items[i]);
             ArtVecFree(&outer);
@@ -2723,7 +2890,7 @@ static int IsDieCutCandidateArt(AIArtHandle h, int requireNoFill)
     if (t == kCompoundPathArt) {
         if (IsClosedDieCutShape(h, requireNoFill)) return 1;
         ArtVec outer = {0};
-        int multi = CollectCompoundOuterPaths(h, requireNoFill, &outer) >= 2;
+        int multi = CollectCompoundOuterPaths(h, requireNoFill, 0, &outer) >= 2;
         ArtVecFree(&outer);
         return multi;
     }
@@ -2740,7 +2907,7 @@ static int AddDieCutCandidateArt(AIArtHandle h, int requireNoFill, ArtVec *dieCu
     if (N.art->GetArtType(h, &t) != 0) return 0;
     if (t == kCompoundPathArt) {
         ArtVec outer = {0};
-        if (CollectCompoundOuterPaths(h, requireNoFill, &outer) >= 2) {
+        if (CollectCompoundOuterPaths(h, requireNoFill, 0, &outer) >= 2) {
             if (containers) ArtVecPushUnique(containers, h);
             for (int i = 0; i < outer.count; i++) ArtVecPushUnique(dieCuts, outer.items[i]);
             ArtVecFree(&outer);
@@ -3095,11 +3262,11 @@ static void HandleBatchMaskInspect(const char *reqJson, StrBuf *out)
         int *hitCount      = (int *)calloc((size_t)contents.count, sizeof(int));
         if (cBoxes && cValid && hitCount) {
             for (int j = 0; j < contents.count; j++) {
-                cValid[j] = GetArtVisualBounds(contents.items[j], &cBoxes[j]);
+                cValid[j] = GetArtEffectiveBounds(contents.items[j], &cBoxes[j]);
             }
             for (int d = 0; d < dieCuts.count; d++) {
                 AIRealRect dBox;
-                if (!GetArtVisualBounds(dieCuts.items[d], &dBox)) continue;
+                if (!GetArtEffectiveBounds(dieCuts.items[d], &dBox)) continue;
                 AIRealRect testBox = ExpandRectByPt(&dBox, tolPt);
                 int hits = 0;
                 for (int j = 0; j < contents.count; j++) {
@@ -3182,11 +3349,11 @@ static void HandleBatchMaskRun(const char *reqJson, StrBuf *out)
     }
 
     for (int j = 0; j < C; j++) {
-        cValid[j] = GetArtVisualBounds(contents.items[j], &cBoxes[j]);
+        cValid[j] = GetArtEffectiveBounds(contents.items[j], &cBoxes[j]);
     }
     for (int d = 0; d < D; d++) {
         AIRealRect dBox;
-        if (!GetArtVisualBounds(dieCuts.items[d], &dBox)) continue;
+        if (!GetArtEffectiveBounds(dieCuts.items[d], &dBox)) continue;
         AIRealRect testBox = ExpandRectByPt(&dBox, tolPt);
         for (int j = 0; j < C; j++) {
             if (!cValid[j]) continue;
@@ -3227,7 +3394,7 @@ static void HandleBatchMaskRun(const char *reqJson, StrBuf *out)
         }
 
         AIArtHandle dieCut = dieCuts.items[d];
-        /* 原位锚点: 优先建在首个命中内容对象的正上方, 保留在内容原图层与堆叠位; 空刀线则建在原刀线上方 */
+        /* 原位锚点: 优先建在首个命中内容对象的正上方, 保留在内容原图层与堆叠位; 空刀线则建在原刀线(复合路径需上浮至外层)上方 */
         AIArtHandle anchor = dieCut;
         for (int j = 0; j < C; j++) {
             if (mat[(size_t)d * (size_t)C + (size_t)j]) {
@@ -3235,6 +3402,7 @@ static void HandleBatchMaskRun(const char *reqJson, StrBuf *out)
                 break;
             }
         }
+        anchor = GetTopmostCompoundAncestor(anchor);
 
         AIArtHandle grp = NULL;
         lastErr = N.art->NewArt(kGroupArt, kPlaceAbove, anchor, &grp);
@@ -3268,7 +3436,7 @@ static void HandleBatchMaskRun(const char *reqJson, StrBuf *out)
             int uValid = 0;
             for (int k = 0; k < placedItems.count; k++) {
                 AIRealRect b;
-                if (!GetArtVisualBounds(placedItems.items[k], &b)) continue;
+                if (!GetArtEffectiveBounds(placedItems.items[k], &b)) continue;
                 if (!uValid) {
                     uBox = b;
                     uValid = 1;
@@ -3279,7 +3447,7 @@ static void HandleBatchMaskRun(const char *reqJson, StrBuf *out)
                     if (b.bottom < uBox.bottom) uBox.bottom = b.bottom;
                 }
             }
-            if (uValid && GetArtVisualBounds(dieCut, &dBox)) {
+            if (uValid && GetArtEffectiveBounds(dieCut, &dBox)) {
                 double dx = 0.5 * (dBox.left + dBox.right) - 0.5 * (uBox.left + uBox.right);
                 double dy = 0.5 * (dBox.top  + dBox.bottom) - 0.5 * (uBox.top  + uBox.bottom);
                 if (fabs(dx) > 1e-4 || fabs(dy) > 1e-4) {
@@ -3297,10 +3465,25 @@ static void HandleBatchMaskRun(const char *reqJson, StrBuf *out)
         ArtVecFree(&placedItems);
 
         /* 直接用原刀线作为剪切蒙版路径(置于剪切组最顶层、清除填描、先设剪切组再设 kArtIsClipMask) */
-        N.art->ReorderArt(dieCut, kPlaceInsideOnTop, grp);
-        ClearArtPaintForMask(dieCut, &emptyStyle);
-        N.group->SetGroupClipped(grp, 1);
-        N.art->SetArtUserAttr(dieCut, kArtIsClipMask, kArtIsClipMask);
+        lastErr = N.art->ReorderArt(dieCut, kPlaceInsideOnTop, grp);
+        if (lastErr == 0) {
+            ClearArtPaintForMask(dieCut, &emptyStyle);
+            lastErr = N.group->SetGroupClipped(grp, 1);
+        }
+        if (lastErr == 0) {
+            lastErr = N.art->SetArtUserAttr(dieCut, kArtIsClipMask, kArtIsClipMask);
+        }
+        if (lastErr != 0) {
+            N.group->SetGroupClipped(grp, 0);
+            N.art->SetArtUserAttr(dieCut, kArtIsClipMask, 0);
+            N.art->ReorderArt(dieCut, kPlaceAbove, grp);
+            AIArtHandle ch = NULL;
+            while (N.art->GetArtFirstChild(grp, &ch) == 0 && ch) {
+                if (N.art->ReorderArt(ch, kPlaceAbove, grp) != 0) break;
+            }
+            N.art->DisposeArt(grp);
+            break;
+        }
         N.art->SetArtBounds(dieCut);
         N.art->SetArtBounds(grp);
 
@@ -3475,8 +3658,8 @@ static int WalkEditableLayers(AILayerHandle layer, ArtVec *arts)
             N.layer->GetLayerIsTemplate(layer, &isTemplate) != 0) return 0;
         if (visible && editable && !isTemplate) {
             AIArtHandle root = NULL, art = NULL;
-            if (N.art->GetFirstArtOfLayer(layer, &root) != 0 || !root ||
-                N.art->GetArtFirstChild(root, &art) != 0) return 0;
+            if (N.art->GetFirstArtOfLayer(layer, &root) != 0) return 0;
+            if (root && N.art->GetArtFirstChild(root, &art) != 0) return 0;
             for (; art; ) {
                 AILayerHandle parentLayer = NULL;
                 if (N.art->GetLayerOfArt(art, &parentLayer) != 0) return 0;
@@ -3589,11 +3772,21 @@ static int PlanArtboardMask(AutoMaskPlan *plan, const AutoMaskOptions *options, 
         plan->invalidBounds++;
         return 1;
     }
+    AIRealRect filterBounds = bounds;
+    if (strcmp(options->shape, "circle") == 0) {
+        double w = bounds.right - bounds.left, h = bounds.top - bounds.bottom;
+        double side = fmin(w, h);
+        double cx = (bounds.left + bounds.right) * 0.5, cy = (bounds.bottom + bounds.top) * 0.5;
+        filterBounds.left = cx - side * 0.5;
+        filterBounds.right = cx + side * 0.5;
+        filterBounds.bottom = cy - side * 0.5;
+        filterBounds.top = cy + side * 0.5;
+    }
     plan->targetArtboards++;
     int start = plan->jobCount;
     for (int i = 0; i < count; i++) {
         AutoMaskItem *item = &plan->items[i];
-        if (!item->bounded || !RectsIntersect(&item->bounds, &bounds)) continue;
+        if (!item->bounded || !RectsIntersect(&item->bounds, &filterBounds)) continue;
         AILayerHandle layer = options->keepLayers ? item->layer : NULL;
         int job = start;
         while (job < plan->jobCount && plan->jobs[job].layer != layer) job++;
@@ -4253,7 +4446,7 @@ static int AppendImposeDieArt(AIArtHandle art, ArtVec *out)
     short type = 0;
     if (N.art->GetArtType(art, &type) == 0 && type == kCompoundPathArt) {
         ArtVec subs = {0};
-        if (CollectCompoundOuterPaths(art, 0, &subs) >= 2) {
+        if (CollectCompoundOuterPaths(art, 0, 1, &subs) >= 2) {
             int start = out->count;
             for (int s = 0; s < subs.count; s++) {
                 ImposeSlot subSlot;
@@ -4304,7 +4497,7 @@ static int CollectImposeDieCuts(const ArtVec *top, ArtVec *out)
             short at = 0;
             if (N.art->GetArtType(art, &at) == 0 && at == kCompoundPathArt) {
                 ArtVec subs = {0};
-                if (CollectCompoundOuterPaths(art, 0, &subs) >= 2) {
+                if (CollectCompoundOuterPaths(art, 0, 1, &subs) >= 2) {
                     for (int s = 0; s < subs.count; s++) {
                         ImposeSlot subSlot;
                         if (ReadImposeSlot(subs.items[s], &subSlot)) {
@@ -4596,19 +4789,30 @@ static const char *UniformImposeOrientation(const ImposeSlot *slots, int count)
     return orientation;
 }
 
+static int CheckImposeRegularGrid(const ArtVec *dieCuts, int *rowsOut, int *colsOut)
+{
+    int rows = 0, cols = 0, regularGrid = 0;
+    ImposeSlot *slots = ReadImposeSlots(dieCuts);
+    if (slots && SortSpatialItems(slots, dieCuts->count, "h-lr-tb", &rows, &cols, &regularGrid) && regularGrid) {
+        int verticalRows = 0, verticalCols = 0, verticalGrid = 0;
+        regularGrid = SortSpatialItems(slots, dieCuts->count, "v-tb-lr", &verticalRows, &verticalCols, &verticalGrid) &&
+                      verticalGrid && rows == verticalRows && cols == verticalCols;
+    }
+    free(slots);
+    if (rowsOut) *rowsOut = rows;
+    if (colsOut) *colsOut = cols;
+    return regularGrid;
+}
+
 static void WriteImposeStatus(StrBuf *out, const ImposeLayers *layers,
                               const ImposeLayerInfo *die, const ImposeLayerInfo *item,
                               const ArtVec *dieCuts, const ArtVec *items, int objectMode,
                               int pickedDieCount, int pickedItemCount, int selectionIsResult)
 {
-    int rows = 0, cols = 0, regularGrid = 0;
+    int rows = 0, cols = 0;
+    int regularGrid = CheckImposeRegularGrid(dieCuts, &rows, &cols);
     ImposeSlot *slots = ReadImposeSlots(dieCuts);
     ImposeSlot *sources = ReadImposeSlots(items);
-    if (slots && SortSpatialItems(slots, dieCuts->count, "h-lr-tb", &rows, &cols, &regularGrid) && regularGrid) {
-        int verticalRows, verticalCols, verticalGrid;
-        regularGrid = SortSpatialItems(slots, dieCuts->count, "v-tb-lr", &verticalRows, &verticalCols, &verticalGrid) &&
-                      verticalGrid && rows == verticalRows && cols == verticalCols;
-    }
     const char *slotOrientation = UniformImposeOrientation(slots, dieCuts->count);
     const char *itemOrientation = UniformImposeOrientation(sources, items->count);
     free(slots);
@@ -4701,19 +4905,20 @@ static void HandleImposeRun(const char *req, StrBuf *out, const ArtVec *dieCuts,
     int move = strcmp(placement, "copy") != 0;
     int repeatBands = strcmp(fill, "row_repeat") == 0;
     int bandEqual = strcmp(fill, "band_equal") == 0;
-    int rows, cols, ignoredRows, ignoredCols, regularGrid;
+    int rows, cols, ignoredRows, ignoredCols, regularGrid = 0;
     ImposeSlot *slots = ReadImposeSlots(dieCuts);
     ImposeSlot *srcs = ReadImposeSlots(items);
     ImposePlacement *placements = NULL;
     int *remaining = calloc((size_t)itemCount, sizeof(*remaining));
     ArtVec results = {0};
     if (!slots || !srcs || !remaining ||
-        !SortSpatialItems(slots, dieCount, order, &rows, &cols, &regularGrid) ||
+        !SortSpatialItems(slots, dieCount, order, &rows, &cols, NULL) ||
         (strcmp(itemOrder, "layer") != 0 && !SortSpatialItems(srcs, itemCount,
             strcmp(itemOrder, "pos_v") == 0 ? "v-tb-lr" : "h-lr-tb", &ignoredRows, &ignoredCols, NULL))) {
         SbAppend(out, "{\"ok\":false,\"error\":\"无法读取拼版边界，请检查图层内的对象。\"}");
         goto done;
     }
+    regularGrid = CheckImposeRegularGrid(dieCuts, NULL, NULL);
     int bandSize = order[0] == 'v' ? rows : cols;
     /* 旧版把「末尾补齐/均等循环补」直接当成 band_equal; 不能整行均分时回退按格均分。 */
     if (!hasEmpty && bandEqual) {
@@ -4912,10 +5117,7 @@ static void HandleImpose(const char *action, const char *req, StrBuf *out)
                 error = "请先在画布中选中闭合刀线或格位对象。";
                 goto done;
             }
-            if (g_imposePickedDies.count) {
-                ArtVecFree(&g_imposePickedItems);
-                g_imposeItemsManual = 0;
-            }
+            /* 重新识别刀线时保留用户已手动固定的拼版对象，仅在下方剔除与新刀线重叠的项 */
         } else {
             if (!PruneImposePicked(&layers, &g_imposePickedDies, 0, &dieCuts) ||
                 !PruneImposePicked(&layers, &g_imposePickedDieRoots, 0, &dieRoots)) goto done;
@@ -5016,9 +5218,29 @@ done:
 
 /* ---------------- WM_COPYDATA 总入口 (运行于 Illustrator 主线程) ---------------- */
 
+static int IsSafeIpcPath(const wchar_t *path)
+{
+    if (!path || !path[0]) return 0;
+    if (wcsstr(path, L"..") != NULL) return 0;
+    wchar_t tempDir[MAX_PATH], ipcRoot[MAX_PATH], fullIpc[MAX_PATH], fullPath[MAX_PATH];
+    DWORD tn = GetTempPathW(MAX_PATH, tempDir);
+    if (tn == 0 || tn >= MAX_PATH) return 0;
+    int rn = _snwprintf(ipcRoot, MAX_PATH, L"%syunli-ipc", tempDir);
+    if (rn <= 0 || rn >= MAX_PATH) return 0;
+    if (!_wfullpath(fullIpc, ipcRoot, MAX_PATH)) return 0;
+    if (!_wfullpath(fullPath, path, MAX_PATH)) return 0;
+    size_t rootLen = wcslen(fullIpc);
+    while (rootLen > 0 && (fullIpc[rootLen - 1] == L'\\' || fullIpc[rootLen - 1] == L'/')) {
+        fullIpc[--rootLen] = L'\0';
+    }
+    if (rootLen == 0) return 0;
+    if (_wcsnicmp(fullPath, fullIpc, rootLen) != 0) return 0;
+    return fullPath[rootLen] == L'\\' || fullPath[rootLen] == L'/';
+}
+
 YUNLI_NATIVE_API int __cdecl YunLiNativeHandleCopyData(const COPYDATASTRUCT *cds)
 {
-    if (!cds || cds->dwData != YUNLI_IPC_MAGIC || !cds->lpData || cds->cbData < 4) return 0;
+    if (!cds || cds->dwData != YUNLI_IPC_MAGIC || !cds->lpData || cds->cbData < 4 || cds->cbData > 16384) return 0;
 
     /* 负载格式: L"<reqPath>|<resPath>" */
     size_t wlen = cds->cbData / sizeof(wchar_t);
@@ -5032,6 +5254,10 @@ YUNLI_NATIVE_API int __cdecl YunLiNativeHandleCopyData(const COPYDATASTRUCT *cds
     *sep = 0;
     const wchar_t *reqPath = copy;
     const wchar_t *resPath = sep + 1;
+    if (!IsSafeIpcPath(reqPath) || !IsSafeIpcPath(resPath)) {
+        free(copy);
+        return 0;
+    }
 
     StrBuf out = {0};
     char *reqJson = ReadFileUtf8(reqPath);
@@ -5064,11 +5290,17 @@ YUNLI_NATIVE_API int __cdecl YunLiNativeHandleCopyData(const COPYDATASTRUCT *cds
         if (pushed) N.ctx->PopAppContext(appCtx);
     }
 
-    if (out.buf) WriteFileUtf8(resPath, out.buf, out.len);
+    int wrote = 0;
+    if (out.oom) {
+        static const char kOom[] = "{\"ok\":false,\"error\":\"内存不足，无法生成响应。\"}";
+        wrote = WriteFileUtf8(resPath, kOom, sizeof(kOom) - 1);
+    } else if (out.buf) {
+        wrote = WriteFileUtf8(resPath, out.buf, out.len);
+    }
     free(out.buf);
     free(reqJson);
     free(copy);
-    return 1;
+    return wrote;
 }
 
 BOOL WINAPI DllMain(HINSTANCE hinstDLL, DWORD fdwReason, LPVOID lpvReserved)

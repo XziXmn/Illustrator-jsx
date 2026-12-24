@@ -149,6 +149,8 @@ namespace YunLi.Core
 		private readonly string hostPath;
 
 		private Dictionary<string, Face> catalog;
+		private readonly object catalogLock = new object();
+		private static readonly object registerLock = new object();
 
 		private List<KeyValuePair<string, Face>> styled;
 
@@ -294,6 +296,8 @@ namespace YunLi.Core
 
 		private void RegisterIllustratorFonts()
 		{
+			lock (registerLock)
+			{
 			if (registered || string.IsNullOrEmpty(hostPath))
 			{
 				return;
@@ -329,18 +333,26 @@ namespace YunLi.Core
 			catch (UnauthorizedAccessException)
 			{
 			}
+			}
 		}
 
 		private void EnsureCatalog(IntPtr hdc)
 		{
-			if (catalog != null)
+			if (catalog != null && styled != null)
+			{
+				return;
+			}
+			lock (catalogLock)
+			{
+			if (catalog != null && styled != null)
 			{
 				return;
 			}
 			RegisterIllustratorFonts();
-			catalog = new Dictionary<string, Face>(StringComparer.Ordinal);
-			styled = new List<KeyValuePair<string, Face>>();
+			Dictionary<string, Face> localCatalog = new Dictionary<string, Face>(StringComparer.Ordinal);
+			List<KeyValuePair<string, Face>> localStyled = new List<KeyValuePair<string, Face>>();
 			List<string> families = new List<string>();
+			HashSet<string> familySet = new HashSet<string>(StringComparer.Ordinal);
 			LOGFONT font = new LOGFONT
 			{
 				lfCharSet = 1,
@@ -349,7 +361,7 @@ namespace YunLi.Core
 			EnumProc enumProc = delegate(ref ENUMLOGFONTEX f, IntPtr m, uint t, IntPtr d)
 			{
 				string lfFaceName = f.elfLogFont.lfFaceName;
-				if ((t & 1) == 0 && !string.IsNullOrEmpty(lfFaceName) && lfFaceName[0] != '@' && !families.Contains(lfFaceName))
+				if ((t & 1) == 0 && !string.IsNullOrEmpty(lfFaceName) && lfFaceName[0] != '@' && familySet.Add(lfFaceName))
 				{
 					families.Add(lfFaceName);
 				}
@@ -388,14 +400,17 @@ namespace YunLi.Core
 						Family = item
 					};
 					string text = WithFont(hdc, face, () => PostScript(hdc));
-					if (!string.IsNullOrEmpty(text) && !catalog.ContainsKey(text))
+					if (!string.IsNullOrEmpty(text) && !localCatalog.ContainsKey(text))
 					{
-						catalog[text] = face;
+						localCatalog[text] = face;
 					}
-					styled.Add(new KeyValuePair<string, Face>(StyleKey(item) + "|" + StyleKey(item2.Key), face));
+					localStyled.Add(new KeyValuePair<string, Face>(StyleKey(item) + "|" + StyleKey(item2.Key), face));
 				}
 			}
 			GC.KeepAlive(enumProc);
+			styled = localStyled;
+			catalog = localCatalog;
+			}
 		}
 
 		private Face Lookup(string family, string style)
@@ -501,13 +516,17 @@ namespace YunLi.Core
 				int num6 = (array2 == null ? (int?)null : array2.FirstOrDefault((int c) => HasGlyph(hdc, c))) ?? (-1);
 				if (array2 != null && num6 > 0)
 				{
-					list2.Add(Glyphs(hdc, ((char)num6).ToString())[0]);
+					ushort[] lookGlyph = Glyphs(hdc, ((char)num6).ToString());
+					if (lookGlyph == null || lookGlyph.Length == 0) return null;
+					list2.Add(lookGlyph[0]);
 					flag = true;
 				}
 				else if (MatchCore.IsHan(s) && num >= 4 && num2 < Math.Max(1, num / 6) && HasGlyph(hdc, 12288))
 				{
+					ushort[] spaceGlyph = Glyphs(hdc, "\u3000");
+					if (spaceGlyph == null || spaceGlyph.Length == 0) return null;
 					num2++;
-					list2.Add(Glyphs(hdc, "\u3000")[0]);
+					list2.Add(spaceGlyph[0]);
 				}
 				else if (MatchCore.LetterOrNumber(s))
 				{
@@ -665,18 +684,16 @@ namespace YunLi.Core
 			if (boxes == null)
 			{
 				List<double[]> raw = GlyphSpans(hdc, face, text);
-				if (raw.Count > 0)
-				{
-					spans = new Dictionary<int, double[]>();
-					foreach (double[] s in raw) spans[(int)s[0]] = s;
-					emLeft = raw[0][1];
-					emRight = raw[raw.Count - 1][2];
-					if (emRight - emLeft < 1.0) return text;
-					int[] tight = crop.Tight();
-					if (tight == null) return text;
-					inkX = tight[0];
-					inkW = tight[2];
-				}
+				if (raw.Count == 0) return text;
+				spans = new Dictionary<int, double[]>();
+				foreach (double[] s in raw) spans[(int)s[0]] = s;
+				emLeft = raw[0][1];
+				emRight = raw[raw.Count - 1][2];
+				if (emRight - emLeft < 1.0) return text;
+				int[] tight = crop.Tight();
+				if (tight == null) return text;
+				inkX = tight[0];
+				inkW = tight[2];
 			}
 			StringBuilder result = new StringBuilder(text);
 			for (int i = 0; i < text.Length; i++)
@@ -694,16 +711,18 @@ namespace YunLi.Core
 				else
 				{
 					double[] span;
-					if (spans.TryGetValue(i, out span))
+					if (spans != null && spans.TryGetValue(i, out span))
 					{
-						x0 = inkX + (int)((span[0] - emLeft) / (emRight - emLeft) * (double)inkW);
-						x1 = inkX + (int)((span[1] - emLeft) / (emRight - emLeft) * (double)inkW);
+						x0 = inkX + (int)((span[1] - emLeft) / (emRight - emLeft) * (double)inkW);
+						x1 = inkX + (int)((span[2] - emLeft) / (emRight - emLeft) * (double)inkW);
 					}
 				}
 				if (x1 - x0 < 4) continue;
 				Mask charMask = CharMask(crop, x0, x1);
 				if (charMask == null) continue;
-				Drawn drawn = Draw(hdc, face, ch.ToString());
+				Drawn drawn;
+				try { drawn = Draw(hdc, face, ch.ToString()); }
+				catch (Exception) { continue; }
 				if (drawn == null) continue;
 				double baseSim;
 				try { baseSim = CharSim(charMask, drawn); }
@@ -713,7 +732,9 @@ namespace YunLi.Core
 				double bestSim = baseSim;
 				foreach (char alt in alternates)
 				{
-					Drawn candidate = Draw(hdc, face, alt.ToString());
+					Drawn candidate;
+					try { candidate = Draw(hdc, face, alt.ToString()); }
+					catch (Exception) { continue; }
 					if (candidate == null) continue;
 					try
 					{
@@ -1234,7 +1255,7 @@ namespace YunLi.Core
 				// 字形校验:整行比较选出字体后,对落在形近字组里的字做单字掩码复核(混排行/竖排不做)。
 				string verified = null;
 				int corrections = 0;
-				if (!flag2 && best.Count > 0 && indexOf.ContainsKey(best[0].Name))
+				if (!flag && !flag2 && best.Count > 0 && indexOf.ContainsKey(best[0].Name))
 				{
 					verified = VerifyChars(hdc, resolved[indexOf[best[0].Name]].Value, crop, text2, dictionary2, out corrections);
 					if (corrections > 0 && verified != null && verified.Length == text2.Length) text2 = verified;
@@ -1483,45 +1504,53 @@ namespace YunLi.Core
 			}
 			AbortPath(hdc);
 			GraphicsPath graphicsPath = new GraphicsPath(FillMode.Winding);
-			PointF pt = PointF.Empty;
-			for (int j = 0; j < path; j++)
+			try
 			{
-				PointF pointF = new PointF(array2[j].X, array2[j].Y);
-				int num = array3[j] & 6;
-				if (num == 6)
+				PointF pt = PointF.Empty;
+				for (int j = 0; j < path; j++)
 				{
-					graphicsPath.StartFigure();
-					pt = pointF;
-				}
-				else if (num == 2)
-				{
-					graphicsPath.AddLine(pt, pointF);
-					pt = pointF;
-				}
-				else
-				{
-					if (num != 4 || j + 2 >= path || (array3[j + 1] & 6) != 4 || (array3[j + 2] & 6) != 4)
+					PointF pointF = new PointF(array2[j].X, array2[j].Y);
+					int num = array3[j] & 6;
+					if (num == 6)
 					{
-						graphicsPath.Dispose();
-						return null;
+						graphicsPath.StartFigure();
+						pt = pointF;
 					}
-					PointF pt2 = new PointF(array2[j + 1].X, array2[j + 1].Y);
-					PointF pointF2 = new PointF(array2[j + 2].X, array2[j + 2].Y);
-					graphicsPath.AddBezier(pt, pointF, pt2, pointF2);
-					j += 2;
-					pt = pointF2;
+					else if (num == 2)
+					{
+						graphicsPath.AddLine(pt, pointF);
+						pt = pointF;
+					}
+					else
+					{
+						if (num != 4 || j + 2 >= path || (array3[j + 1] & 6) != 4 || (array3[j + 2] & 6) != 4)
+						{
+							graphicsPath.Dispose();
+							return null;
+						}
+						PointF pt2 = new PointF(array2[j + 1].X, array2[j + 1].Y);
+						PointF pointF2 = new PointF(array2[j + 2].X, array2[j + 2].Y);
+						graphicsPath.AddBezier(pt, pointF, pt2, pointF2);
+						j += 2;
+						pt = pointF2;
+					}
+					if ((array3[j] & 1) != 0)
+					{
+						graphicsPath.CloseFigure();
+					}
 				}
-				if ((array3[j] & 1) != 0)
+				if (graphicsPath.PointCount == 0)
 				{
-					graphicsPath.CloseFigure();
+					graphicsPath.Dispose();
+					return null;
 				}
+				return graphicsPath;
 			}
-			if (graphicsPath.PointCount == 0)
+			catch
 			{
 				graphicsPath.Dispose();
-				return null;
+				throw;
 			}
-			return graphicsPath;
 		}
 	}
 	public static class Json
@@ -1544,9 +1573,14 @@ namespace YunLi.Core
 
 		public static Dictionary<string, object> Object(string s)
 		{
+			if (string.IsNullOrEmpty(s))
+				throw new Exception("JSON 内容为空。");
 			lock (Gate)
 			{
-				return Serializer.Deserialize<Dictionary<string, object>>(s);
+				Dictionary<string, object> obj = Serializer.Deserialize<Dictionary<string, object>>(s);
+				if (obj == null)
+					throw new Exception("JSON 对象格式无效。");
+				return obj;
 			}
 		}
 
@@ -1600,6 +1634,7 @@ namespace YunLi.Core
 			private readonly int parent;
 
 			private readonly string toolsDir;
+			private readonly System.Threading.SemaphoreSlim bridgeGate = new System.Threading.SemaphoreSlim(1, 1);
 
 			public HostBridge(string resources, string host, int parentPid)
 			{
@@ -1726,10 +1761,12 @@ namespace YunLi.Core
 			public Task<object> ExecuteTool(string action, Dictionary<string, object> payload)
 			{
 				string tools = File.ReadAllText(Path.Combine(toolsDir, "dispatch.jsx"));
-				// 宿主脚本更新后也要重新注入，避免常驻引擎仍使用没有预览能力的旧代码。
+				string json2Path = Path.Combine(toolsDir, "json2.jsx");
+				string json2Text = File.Exists(json2Path) ? File.ReadAllText(json2Path) : "";
+				// 宿主脚本或 json2 兼容层更新后也要重新注入，避免常驻引擎仍使用旧代码。
 				string toolsBuild;
 				using (var hash = System.Security.Cryptography.SHA256.Create())
-					toolsBuild = BitConverter.ToString(hash.ComputeHash(Encoding.UTF8.GetBytes(tools))).Replace("-", "");
+					toolsBuild = BitConverter.ToString(hash.ComputeHash(Encoding.UTF8.GetBytes(tools + "\n//JSON2\n" + json2Text))).Replace("-", "");
 				string script = "#targetengine \"yunli-tools\"\n" + guard + "\nYunLiCheckHost(" + major + "," + Json.Encode(hostExecutable) + ");\nvar YUNLI_HOST_DIR = " + Json.Encode(toolsDir) + ";\nif(typeof YunLiToolsBuild==='undefined'||YunLiToolsBuild!=='" + toolsBuild + "'){$.evalFile(new File(YUNLI_HOST_DIR+'/json2.jsx'));}\nif(typeof YunLiToolsBuild==='undefined'||YunLiToolsBuild!=='" + toolsBuild + "'){\n" + tools + "\nvar YunLiToolsBuild='" + toolsBuild + "';}\nif(typeof YunLiTools==='undefined'){throw new Error(\"工具桥未注入\");}\nYunLiTools.dispatch(" + Json.Encode(action) + "," + Json.Encode(Uri.EscapeDataString(Json.Encode(payload ?? new Dictionary<string, object>()))) + ");";
 				return RunInIllustrator(script);
 			}
@@ -1741,11 +1778,15 @@ namespace YunLi.Core
 				Thread thread = new Thread((ThreadStart)delegate
 				{
 					object obj = null;
+					bridgeGate.Wait();
 					try
 					{
-						if (Process.GetProcessById(parent).HasExited)
+						using (Process parentProc = Process.GetProcessById(parent))
 						{
-							throw new Exception("Illustrator 已退出。");
+							if (parentProc.HasExited)
+							{
+								throw new Exception("Illustrator 已退出。");
+							}
 						}
 						obj = Connect();
 						string text5 = null;
@@ -1795,6 +1836,7 @@ namespace YunLi.Core
 						{
 							Marshal.ReleaseComObject(obj);
 						}
+						bridgeGate.Release();
 					}
 				});
 				thread.IsBackground = true;
@@ -2552,7 +2594,7 @@ namespace YunLi.Core
 
 		public static double? Forgiving(Mask a, Mask b, List<int[]> runs, List<int[]> onto, double scale)
 		{
-			if (runs.Count != onto.Count || runs.Count < 5)
+			if (a == null || b == null || a.Width != b.Width || a.Height != b.Height || runs.Count != onto.Count || runs.Count < 5)
 			{
 				return null;
 			}
@@ -2669,12 +2711,17 @@ namespace YunLi.Core
 
 		public static IEnumerable<int> Scalars(string text)
 		{
+			if (string.IsNullOrEmpty(text)) yield break;
 			for (int i = 0; i < text.Length; i++)
 			{
 				if (char.IsHighSurrogate(text[i]) && i + 1 < text.Length && char.IsLowSurrogate(text[i + 1]))
 				{
 					yield return char.ConvertToUtf32(text[i], text[i + 1]);
 					i++;
+				}
+				else if (char.IsSurrogate(text[i]))
+				{
+					yield return 0xFFFD;
 				}
 				else
 				{
@@ -2967,6 +3014,7 @@ namespace YunLi.Core
 
 		public static Mask JoinedMask(Mask crop, int[] bounds, List<Piece> pieces)
 		{
+			if (crop == null || bounds == null || pieces == null || pieces.Count == 0) return crop;
 			int num = Math.Max(4, bounds[3] / 2);
 			int num2 = pieces.Sum((Piece p) => p.Right - p.Left) + num * (pieces.Count - 1);
 			int num3 = 0;

@@ -24,7 +24,9 @@
   $("pdf-run").addEventListener("click", function () {
     if (!file) { setStatus("请先选择 PDF 或 AI。", "err"); return; }
     var button = this;
+    var browse = $("pdf-browse");
     button.disabled = true;
+    if (browse) browse.disabled = true;
     setStatus("正在转曲…", "");
     $("pdf-results").textContent = "";
     YunLiTool.requestNative("tool", { action: "pdfOutline", payload: { files: [file] } }, function (progress) {
@@ -39,15 +41,18 @@
         row.className = "hint";
         if (item.ok === false) {
           failed = true;
-          row.textContent = item.error;
+          row.textContent = item.error || "转曲失败。";
         } else {
-          row.textContent = item.note + " " + (item.output || "").replace(/^.*[\\/]/, "");
+          row.textContent = (item.note ? (item.note + " ") : "") + (item.output || "").replace(/^.*[\\/]/, "");
         }
         box.appendChild(row);
       });
       setStatus(failed ? "转曲失败。" : "转曲完成。", failed ? "err" : "ok");
     }).catch(function (e) {
       setStatus(e.message, "err");
-    }).then(function () { button.disabled = false; });
+    }).then(function () {
+      button.disabled = false;
+      if (browse) browse.disabled = false;
+    });
   });
 })();

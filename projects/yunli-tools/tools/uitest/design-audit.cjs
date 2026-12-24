@@ -7,7 +7,7 @@ const root = path.resolve(__dirname, "../../dist/payload/assets/web");
 const shots = path.join(__dirname, "shots");
 const mock = fs.readFileSync(path.join(__dirname, "ui-preview.js"), "utf8");
 const sizes = [[272,400],[348,648],[360,560],[460,640],[500,700],[640,400],[640,520],[1280,800]];
-const surfaces = ["home","marks","export","export-layers","impose","impose-object","split","batchmask","batchmask-artboard","batchmask-object","spotselect","pdf","restore","overlay","merge"];
+const surfaces = ["home","marks","export","export-layers","impose","impose-object","split","batchmask","batchmask-artboard","batchmask-object","spotselect","pdf","barcode","barcode-style","barcode-extra","barcode-export","restore","overlay","merge"];
 const mime = { ".html":"text/html", ".css":"text/css", ".js":"text/javascript", ".png":"image/png", ".wasm":"application/wasm" };
 async function measure(page) {
   return page.evaluate(() => {
@@ -84,7 +84,8 @@ async function routeAssets(page) {
       await page.addInitScript(value => localStorage.setItem("yunli-theme",value),theme);
       const font = ["restore","overlay","merge"].includes(surface);
       const maskMode = surface.startsWith("batchmask-") ? surface.slice("batchmask-".length) : null;
-      const route = font ? "fonts" : maskMode ? "batchmask" : surface === "export-layers" ? "export" : surface === "impose-object" ? "impose" : surface;
+      const bcTab = surface === "barcode" ? "data" : surface.startsWith("barcode-") ? surface.slice("barcode-".length) : null;
+      const route = font ? "fonts" : maskMode ? "batchmask" : bcTab ? "barcode" : surface === "export-layers" ? "export" : surface === "impose-object" ? "impose" : surface;
       await page.goto("http://local.test/index.html#" + route);
       if (font) {
         await page.locator("#restore-capture").waitFor({state:"visible"});
@@ -123,13 +124,22 @@ async function routeAssets(page) {
         await page.waitForFunction(() => !document.getElementById("bm-run").disabled);
       } else if (surface === "spotselect") {
         await page.waitForFunction(() => !document.getElementById("ss-run").disabled);
+      } else if (route === "barcode") {
+        await page.waitForFunction(() => {
+          const s = document.getElementById("bc-ruler");
+          return s && s._ylWrap && document.getElementById("bc-status").textContent.length > 0;
+        });
+        if (bcTab && bcTab !== "data") {
+          await page.locator("#bc-tab-" + bcTab).click();
+          await page.locator("#bc-panel-" + bcTab).waitFor({state:"visible"});
+        }
       } else await page.waitForFunction(() => !document.getElementById("marks-run").disabled);
       const result = await measure(page);
       const label = surface + " " + width + "x" + height + " " + theme;
       assert.equal(result.width,result.viewport,label + " 主区域宽度");
       assert.equal(result.homeItems,result.expectedItems,label + " 首页入口完整性");
       assert.equal(result.active,surface === "home" ? undefined : route,label + " 当前导航");
-      assert.equal(result.heading,font ? "字体与文字" : {home:"工作台",marks:"印刷标记",export:"文件导出","export-layers":"文件导出",split:"图片分切",batchmask:"批量蒙版",impose:"自动拼版",spotselect:"专色选择",pdf:"PDF 转曲"}[route],label + " 页面标题");
+      assert.equal(result.heading,font ? "字体与文字" : {home:"工作台",marks:"印刷标记",export:"文件导出","export-layers":"文件导出",split:"图片分切",batchmask:"批量蒙版",impose:"自动拼版",spotselect:"专色选择",pdf:"PDF 转曲",barcode:"条码生成"}[route],label + " 页面标题");
       assert.deepEqual(result.overflow,[],label + " 横向溢出");
       assert.deepEqual(result.badFields,[],label + " 控件裁剪或高度异常");
       assert.ok(result.footerVisible,label + " 操作栏可见");
@@ -919,6 +929,14 @@ async function routeAssets(page) {
     await bc.locator("#bc-exp-fit-row").waitFor({state:"visible"});
     const fitWidth = await bc.locator('.yl-select[data-for="bc-exp-fit"]').evaluate(el => el.getBoundingClientRect().width);
     assert.equal(Math.round(fitWidth),136,"340px 窄窗下填充方式选择器宽 136px");
+    // 条码页签与分段键盘可达
+    await bc.locator("#bc-tab-data").focus();
+    await bc.locator("#bc-tab-data").press("ArrowRight");
+    assert.equal(await bc.locator("#bc-tab-style").getAttribute("aria-selected"), "true", "方向键切换条码页签");
+    const cmBtn = bc.locator('#bc-color-mode .seg-btn[data-value="k100"]');
+    await cmBtn.focus();
+    await cmBtn.press("ArrowRight");
+    assert.equal(await bc.locator('#bc-color-mode .seg-btn[data-value="custom"]').getAttribute("aria-checked"), "true", "方向键切换色彩分段");
     await bc.close();
     console.log(count + "/" + sizes.length * surfaces.length * 2 + " 布局检查通过（模拟桥）");
   } finally { await browser.close(); }

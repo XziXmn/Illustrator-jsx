@@ -132,7 +132,7 @@ namespace YunLi.Core
                     }
                     cell.Append(c); i++; continue;
                 }
-                if (c == '"') { quoted = true; i++; continue; }
+                if (c == '"' && cell.Length == 0) { quoted = true; i++; continue; }
                 if (c == sep)
                 {
                     cells.Add(cell.ToString()); cell.Length = 0; i++; continue;
@@ -228,8 +228,7 @@ namespace YunLi.Core
                         if (ridAttr != null) rid = ridAttr.Value;
                         string target;
                         if (string.IsNullOrEmpty(rid) || !rels.TryGetValue(rid, out target)) target = "worksheets/sheet" + order + ".xml";
-                        string entry = target.StartsWith("/") ? target.TrimStart('/') : "xl/" + target.Replace("\\", "/");
-                        entry = entry.Replace("xl/./", "xl/").Replace("//", "/");
+                        string entry = ResolveXlsxEntry(target);
                         List<string[]> rows = ReadWorksheet(zip, entry, shared);
                         sheets.Add(BuildSheet(name, rows));
                     }
@@ -237,6 +236,14 @@ namespace YunLi.Core
                 if (sheets.Count == 0) sheets.Add(BuildSheet("Sheet1", new List<string[]>()));
             }
             return sheets;
+        }
+
+        private static string ResolveXlsxEntry(string target)
+        {
+            string raw = Uri.UnescapeDataString((target ?? "").Replace("\\", "/"));
+            Uri baseUri = new Uri("https://xlsx.local/xl/workbook.xml");
+            Uri resolved = raw.StartsWith("/") ? new Uri("https://xlsx.local" + raw) : new Uri(baseUri, raw);
+            return resolved.AbsolutePath.TrimStart('/');
         }
 
         private static XmlDocument LoadXml(ZipArchive zip, string entry)
@@ -252,9 +259,14 @@ namespace YunLi.Core
             if (item == null) return null;
             XmlDocument doc = new XmlDocument();
             doc.XmlResolver = null;
+            XmlReaderSettings settings = new XmlReaderSettings {
+                DtdProcessing = DtdProcessing.Prohibit,
+                XmlResolver = null
+            };
             using (Stream s = item.Open())
+            using (XmlReader xr = XmlReader.Create(s, settings))
             {
-                doc.Load(s);
+                doc.Load(xr);
             }
             return doc;
         }
@@ -268,11 +280,23 @@ namespace YunLi.Core
             foreach (XmlNode si in items)
             {
                 StringBuilder text = new StringBuilder();
-                // XmlNode 没有 GetElementsByTagName, 必须先转成 XmlElement。
-                XmlElement siElement = si as XmlElement;
-                if (siElement == null) { list.Add(""); continue; }
-                XmlNodeList runs = siElement.GetElementsByTagName("t");
-                foreach (XmlNode t in runs) text.Append(t.InnerText);
+                foreach (XmlNode child in si.ChildNodes)
+                {
+                    if (child.NodeType != XmlNodeType.Element) continue;
+                    // 仅收集 <si> 直接子 <t> 与富文本 <r>/<t>，跳过拼音注音 <rPh>。
+                    if (child.LocalName == "t")
+                    {
+                        text.Append(child.InnerText);
+                    }
+                    else if (child.LocalName == "r")
+                    {
+                        foreach (XmlNode rc in child.ChildNodes)
+                        {
+                            if (rc.NodeType == XmlNodeType.Element && rc.LocalName == "t")
+                                text.Append(rc.InnerText);
+                        }
+                    }
+                }
                 list.Add(text.ToString());
             }
             return list;
@@ -314,17 +338,19 @@ namespace YunLi.Core
             {
                 Dictionary<int, string> cells = new Dictionary<int, string>();
                 int maxCol = -1;
+                int nextCol = 0;
                 while (reader.Read())
                 {
                     if (reader.NodeType == XmlNodeType.Element && reader.LocalName == "row")
                     {
-                        cells.Clear(); maxCol = -1;
+                        cells.Clear(); maxCol = -1; nextCol = 0;
                     }
                     else if (reader.NodeType == XmlNodeType.Element && reader.LocalName == "c")
                     {
                         string reference = reader.GetAttribute("r");
                         string type = reader.GetAttribute("t");
-                        int col = ColumnIndex(reference);
+                        int col = string.IsNullOrEmpty(reference) ? nextCol : ColumnIndex(reference);
+                        nextCol = col + 1;
                         string value = ReadCellValue(reader, type, shared);
                         if (value == null) value = "";
                         cells[col] = value;
@@ -483,30 +509,48 @@ namespace YunLi.Core
             };
         }
 
-        // 带 alpha 通道的图片先合成到白底, 返回可用于识别的新路径; 不透明图片原样返回且 tempPath=null。
+        // 带 alpha 通道(含 PNG-8 索引透明色板)的图片先合成到白底; 只解码一次图片。
+        private static bool HasTransparentPalette(Image img)
+        {
+            if ((img.PixelFormat & PixelFormat.Indexed) == 0) return false;
+            try
+            {
+                Color[] entries = img.Palette != null ? img.Palette.Entries : null;
+                if (entries == null) return false;
+                for (int i = 0; i < entries.Length; i++)
+                {
+                    if (entries[i].A < 255) return true;
+                }
+            }
+            catch (Exception) { }
+            return false;
+        }
+
         private static string FlattenAlphaIfNeeded(string imagePath, out string tempPath)
         {
             tempPath = null;
             try
             {
-                using (Image probe = Image.FromFile(imagePath))
-                {
-                    if (!Image.IsAlphaPixelFormat(probe.PixelFormat)) return imagePath;
-                }
-                string flat = Path.Combine(Path.GetTempPath(), "yunli-ocr-flat-" + Guid.NewGuid().ToString("N") + ".png");
                 using (Image source = Image.FromFile(imagePath))
-                using (Bitmap canvas = new Bitmap(source.Width, source.Height, PixelFormat.Format24bppRgb))
                 {
-                    using (Graphics g = Graphics.FromImage(canvas))
+                    bool hasAlpha = Image.IsAlphaPixelFormat(source.PixelFormat)
+                        || ((source.Flags & (int)ImageFlags.HasAlpha) != 0)
+                        || HasTransparentPalette(source);
+                    if (!hasAlpha) return imagePath;
+                    string flat = Path.Combine(Path.GetTempPath(), "yunli-ocr-flat-" + Guid.NewGuid().ToString("N") + ".png");
+                    using (Bitmap canvas = new Bitmap(source.Width, source.Height, PixelFormat.Format24bppRgb))
                     {
-                        g.CompositingMode = CompositingMode.SourceOver;
-                        g.Clear(Color.White);
-                        g.DrawImage(source, 0, 0, source.Width, source.Height);
+                        using (Graphics g = Graphics.FromImage(canvas))
+                        {
+                            g.CompositingMode = CompositingMode.SourceOver;
+                            g.Clear(Color.White);
+                            g.DrawImage(source, 0, 0, source.Width, source.Height);
+                        }
+                        canvas.Save(flat, ImageFormat.Png);
                     }
-                    canvas.Save(flat, ImageFormat.Png);
+                    tempPath = flat;
+                    return flat;
                 }
-                tempPath = flat;
-                return flat;
             }
             catch (Exception)
             {
@@ -572,6 +616,11 @@ namespace YunLi.Core
 
         public static string FormatFileName(string template, string symbolic, string data, int index, int copy, int total, Size size, string ext)
         {
+            return FormatFileNameCore(template, symbolic, data, index, copy, total, size, ext, false);
+        }
+
+        private static string FormatFileNameCore(string template, string symbolic, string data, int index, int copy, int total, Size size, string ext, bool sizeInPx)
+        {
             string tpl = string.IsNullOrEmpty(template) ? "{name}-{index:3}" : template;
             DateTime now = DateTime.Now;
             StringBuilder sb = new StringBuilder();
@@ -603,7 +652,11 @@ namespace YunLi.Core
                     case "date": value = now.ToString("yyyyMMdd", Inv); break;
                     case "time": value = now.ToString("HHmmss", Inv); break;
                     case "datetime": value = now.ToString("yyyyMMdd-HHmmss", Inv); break;
-                    case "size": value = Math.Round(size.Width * MmPerUnit).ToString(Inv) + "x" + Math.Round(size.Height * MmPerUnit).ToString(Inv) + "mm"; break;
+                    case "size":
+                        value = sizeInPx
+                            ? (size.Width.ToString(Inv) + "x" + size.Height.ToString(Inv) + "px")
+                            : (Math.Round(size.Width * MmPerUnit).ToString(Inv) + "x" + Math.Round(size.Height * MmPerUnit).ToString(Inv) + "mm");
+                        break;
                     case "ext": value = ext; break;
                     case "rand": value = new Random(Guid.NewGuid().GetHashCode()).Next(1000, 9999).ToString(Inv); break;
                     default: value = "{" + token + "}"; break;
@@ -638,6 +691,15 @@ namespace YunLi.Core
             }
             string s = sb.ToString().Trim().TrimEnd('.');
             if (s.Length > 120) s = s.Substring(0, 120);
+            if (!string.IsNullOrEmpty(s))
+            {
+                string upper = s.ToUpperInvariant();
+                if (upper == "CON" || upper == "PRN" || upper == "AUX" || upper == "NUL"
+                    || (upper.Length == 4 && (upper.StartsWith("COM") || upper.StartsWith("LPT")) && upper[3] >= '1' && upper[3] <= '9'))
+                {
+                    s = "_" + s;
+                }
+            }
             return s;
         }
 
@@ -649,7 +711,11 @@ namespace YunLi.Core
             {
                 path = Path.Combine(folder, baseName + "_" + n.ToString(Inv) + "." + ext);
                 n++;
-                if (n > 9999) break;
+                if (n > 9999)
+                {
+                    path = Path.Combine(folder, baseName + "_" + Guid.NewGuid().ToString("N").Substring(0, 8) + "." + ext);
+                    break;
+                }
             }
             return path;
         }
@@ -692,9 +758,10 @@ namespace YunLi.Core
                     bool px = (Json.String(custom, "unit") ?? "mm") == "px";
                     pageTarget = new Size((int)Math.Round(px ? cw : cw * UnitPerMm), (int)Math.Round(px ? ch : ch * UnitPerMm));
                 }
-                string path = UniquePath(folder, FormatFileName(template, DefName(items[0]),
+                bool sizeInPx = custom != null && Bool(custom, "enabled") && (Json.String(custom, "unit") ?? "mm") == "px";
+                string path = UniquePath(folder, FormatFileNameCore(template, DefName(items[0]),
                     Json.String(items[0] as Dictionary<string, object>, "displayText") ?? "",
-                    1, 1, items.Length, OutputSize(items[0] as Dictionary<string, object>, custom), "pdf"), "pdf");
+                    1, 1, items.Length, OutputSize(items[0] as Dictionary<string, object>, custom), "pdf", sizeInPx), "pdf");
                 WritePdfMulti(path, items, style, pageTarget, custom);
                 files.Add(new Dictionary<string, object> { { "path", path }, { "count", items.Length }, { "pages", items.Length } });
                 return new Dictionary<string, object> { { "count", 1 }, { "files", files.ToArray() }, { "format", format }, { "mode", mode } };
@@ -707,7 +774,8 @@ namespace YunLi.Core
                     Dictionary<string, object> item = items[i] as Dictionary<string, object>;
                     string name = DefName(item);
                     Size size = OutputSize(item, custom);
-                    string baseName = FormatFileName(template, name, Json.String(item, "displayText") ?? Json.String(item, "rawText"), i + 1, i + 1, items.Length, size, format);
+                    bool sizeInPx = custom != null && Bool(custom, "enabled") && (Json.String(custom, "unit") ?? "mm") == "px";
+                    string baseName = FormatFileNameCore(template, name, Json.String(item, "displayText") ?? Json.String(item, "rawText"), i + 1, i + 1, items.Length, size, format, sizeInPx);
                     string path = UniquePath(folder, baseName, format);
                     WriteOne(path, format, new object[] { item }, style, custom, 1, 0, 0);
                     files.Add(new Dictionary<string, object> { { "path", path }, { "index", i + 1 } });
@@ -718,7 +786,8 @@ namespace YunLi.Core
             // layout: 单文件网格排版
             List<object> grid = BuildGrid(items, columns, gapX, gapY);
             Size pageSize = LayoutSize(grid, columns, custom);
-            string sheetName = FormatFileName(template, "Layout", "", 1, 1, items.Length, pageSize, format);
+            bool layoutSizeInPx = custom != null && Bool(custom, "enabled") && (Json.String(custom, "unit") ?? "mm") == "px";
+            string sheetName = FormatFileNameCore(template, "Layout", "", 1, 1, items.Length, pageSize, format, layoutSizeInPx);
             string sheetPath = UniquePath(folder, sheetName, format);
             WriteOne(sheetPath, format, grid.ToArray(), style, custom, columns, gapX, gapY);
             files.Add(new Dictionary<string, object> { { "path", sheetPath }, { "count", items.Length } });
@@ -895,7 +964,9 @@ namespace YunLi.Core
             if (mode == "custom")
             {
                 string hex = Json.String(style, background ? "bg" : "fg");
-                return string.IsNullOrEmpty(hex) ? (background ? "#FFFFFF" : "#000000") : hex;
+                string fallback = background ? "#FFFFFF" : "#000000";
+                if (string.IsNullOrEmpty(hex)) return fallback;
+                return System.Text.RegularExpressions.Regex.IsMatch(hex, "^#[0-9A-Fa-f]{6}$") ? hex : fallback;
             }
             return background ? "#FFFFFF" : "#000000";
         }
@@ -945,9 +1016,13 @@ namespace YunLi.Core
             string bg = StyleColor(style, true);
             string fontFamily = style != null ? Json.String(style, "font") : null;
             if (string.IsNullOrEmpty(fontFamily)) fontFamily = "Arial";
+            bool customEnabled = custom != null && Bool(custom, "enabled");
+            bool customPx = customEnabled && (Json.String(custom, "unit") ?? "mm") == "px";
+            string widthAttr = customPx ? F(w) : (customEnabled ? (F(Num(custom, "width", 50)) + "mm") : (F(w * MmPerUnit) + "mm"));
+            string heightAttr = customPx ? F(h) : (customEnabled ? (F(Num(custom, "height", 30)) + "mm") : (F(h * MmPerUnit) + "mm"));
             StringBuilder sb = new StringBuilder();
             sb.Append("<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n");
-            sb.Append("<svg xmlns=\"http://www.w3.org/2000/svg\" viewBox=\"0 0 ").Append(F(w)).Append(' ').Append(F(h)).Append("\" width=\"").Append(F(w)).Append("\" height=\"").Append(F(h)).Append("\">\n");
+            sb.Append("<svg xmlns=\"http://www.w3.org/2000/svg\" viewBox=\"0 0 ").Append(F(w)).Append(' ').Append(F(h)).Append("\" width=\"").Append(widthAttr).Append("\" height=\"").Append(heightAttr).Append("\">\n");
             if (crop)
             {
                 sb.Append("<defs><clipPath id=\"bc-clip\"><rect x=\"0\" y=\"0\" width=\"").Append(F(w)).Append("\" height=\"").Append(F(h)).Append("\"/></clipPath></defs>\n");
@@ -1003,13 +1078,15 @@ namespace YunLi.Core
                 {
                     object[] pts = ToArray(subs[j]);
                     if (pts.Length == 0) continue;
+                    bool started = false;
                     for (int k = 0; k < pts.Length; k++)
                     {
                         object[] p = ToArray(pts[k]);
                         if (p.Length < 2) continue;
-                        d.Append(k == 0 ? "M" : "L").Append(F(Convert.ToDouble(p[0], Inv) + ox)).Append(' ').Append(F(Convert.ToDouble(p[1], Inv) + oy));
+                        d.Append(started ? "L" : "M").Append(F(Convert.ToDouble(p[0], Inv) + ox)).Append(' ').Append(F(Convert.ToDouble(p[1], Inv) + oy));
+                        started = true;
                     }
-                    d.Append('Z');
+                    if (started) d.Append('Z');
                 }
                 if (d.Length > 0) sb.Append("<path fill-rule=\"evenodd\" d=\"").Append(d).Append("\"/>\n");
             }
@@ -1056,7 +1133,25 @@ namespace YunLi.Core
         private static string EscapeXml(string s)
         {
             if (string.IsNullOrEmpty(s)) return "";
-            return s.Replace("&", "&amp;").Replace("<", "&lt;").Replace(">", "&gt;").Replace("\"", "&quot;");
+            StringBuilder sb = new StringBuilder(s.Length);
+            for (int i = 0; i < s.Length; i++)
+            {
+                char c = s[i];
+                if (c == '&') sb.Append("&amp;");
+                else if (c == '<') sb.Append("&lt;");
+                else if (c == '>') sb.Append("&gt;");
+                else if (c == '"') sb.Append("&quot;");
+                else if (c == '\'') sb.Append("&apos;");
+                else if (c == '\t' || c == '\n' || c == '\r' || (c >= 0x20 && c <= 0xD7FF) || (c >= 0xE000 && c <= 0xFFFD))
+                    sb.Append(c);
+                else if (char.IsHighSurrogate(c) && i + 1 < s.Length && char.IsLowSurrogate(s[i + 1]))
+                {
+                    sb.Append(c);
+                    sb.Append(s[i + 1]);
+                    i++;
+                }
+            }
+            return sb.ToString();
         }
 
         // ---------------------------------------------------------------- 位图
@@ -1094,9 +1189,14 @@ namespace YunLi.Core
             double h = target != null ? target.Value.Height : srcH;
             double sx, sy, dx, dy;
             ComputeFit(srcW, srcH, w, h, custom, out sx, out sy, out dx, out dy);
-            double k = dpi / 96.0;
+            bool customPx = custom != null && Bool(custom, "enabled") && (Json.String(custom, "unit") ?? "mm") == "px";
+            double k = customPx ? 1.0 : (dpi / 96.0);
+            int bmpW = Math.Max(1, (int)Math.Ceiling(w * k));
+            int bmpH = Math.Max(1, (int)Math.Ceiling(h * k));
+            if (bmpW > 24000 || bmpH > 24000 || (long)bmpW * (long)bmpH > 120000000L)
+                throw new Exception("导出位图尺寸过大（" + bmpW + "×" + bmpH + " px），请缩小画布尺寸或降低分辨率。");
             PixelFormat pf = transparent ? PixelFormat.Format32bppArgb : PixelFormat.Format24bppRgb;
-            Bitmap bmp = new Bitmap(Math.Max(1, (int)Math.Ceiling(w * k)), Math.Max(1, (int)Math.Ceiling(h * k)), pf);
+            Bitmap bmp = new Bitmap(bmpW, bmpH, pf);
             bmp.SetResolution(dpi, dpi);
             using (Graphics g = Graphics.FromImage(bmp))
             {
@@ -1143,7 +1243,7 @@ namespace YunLi.Core
                 }
             }
             catch (Exception) { }
-            return new FontFamily("Arial");
+            return FontFamily.GenericSansSerif;
         }
 
         private static void DrawCellGeometry(Graphics g, object cellObj, Brush brush)
@@ -1257,18 +1357,24 @@ namespace YunLi.Core
                     // 文字的 y 是基线, DrawString 的原点在字形左上角, 上移一个 ascent。
                     float ascent = (float)size * family.GetCellAscent(fs) / Math.Max(1f, (float)family.GetEmHeight(fs));
                     Matrix saved = g.Transform;
-                    if (rot != 0)
+                    try
                     {
-                        g.TranslateTransform(ax, ay);
-                        g.RotateTransform((float)rot);
-                        DrawTextLine(g, content, font, brush, lx, -ascent, gap);
+                        if (rot != 0)
+                        {
+                            g.TranslateTransform(ax, ay);
+                            g.RotateTransform((float)rot);
+                            DrawTextLine(g, content, font, brush, lx, -ascent, gap);
+                        }
+                        else
+                        {
+                            DrawTextLine(g, content, font, brush, ax + lx, ay - ascent, gap);
+                        }
+                    }
+                    finally
+                    {
                         g.Transform = saved;
+                        saved.Dispose();
                     }
-                    else
-                    {
-                        DrawTextLine(g, content, font, brush, ax + lx, ay - ascent, gap);
-                    }
-                    saved.Dispose();
                 }
             }
         }
@@ -1324,13 +1430,16 @@ namespace YunLi.Core
             {
                 if (info.FormatID == ImageFormat.Jpeg.Guid) { encoder = info; break; }
             }
-            EncoderParameters parameters = new EncoderParameters(2);
-            parameters.Param[0] = new EncoderParameter(System.Drawing.Imaging.Encoder.Quality, 95L);
-            parameters.Param[1] = new EncoderParameter(System.Drawing.Imaging.Encoder.ColorDepth, 24L);
-            bmp.SetResolution(dpi, dpi);
-            if (encoder != null) bmp.Save(path, encoder, parameters);
-            else bmp.Save(path, ImageFormat.Jpeg);
-            parameters.Dispose();
+            using (EncoderParameters parameters = new EncoderParameters(2))
+            using (EncoderParameter pQuality = new EncoderParameter(System.Drawing.Imaging.Encoder.Quality, 95L))
+            using (EncoderParameter pDepth = new EncoderParameter(System.Drawing.Imaging.Encoder.ColorDepth, 24L))
+            {
+                parameters.Param[0] = pQuality;
+                parameters.Param[1] = pDepth;
+                bmp.SetResolution(dpi, dpi);
+                if (encoder != null) bmp.Save(path, encoder, parameters);
+                else bmp.Save(path, ImageFormat.Jpeg);
+            }
         }
 
         // ---------------------------------------------------------------- PDF
@@ -1486,16 +1595,21 @@ namespace YunLi.Core
                     {
                         object[] pts = ToArray(subs[k]);
                         if (pts.Length < 3) continue;
+                        bool startedPt = false;
                         for (int m = 0; m < pts.Length; m++)
                         {
                             object[] pt = ToArray(pts[m]);
                             if (pt.Length < 2) continue;
                             double px = (Convert.ToDouble(pt[0], Inv) + ox) * PtPerUnit * scaleX + dx;
                             double py = pageH - ((Convert.ToDouble(pt[1], Inv) + oy) * PtPerUnit * scaleY + dy);
-                            sb.Append(F(px)).Append(' ').Append(F(py)).Append(m == 0 ? " m\n" : " l\n");
+                            sb.Append(F(px)).Append(' ').Append(F(py)).Append(startedPt ? " l\n" : " m\n");
+                            startedPt = true;
                         }
-                        sb.Append("h\n");
-                        any = true;
+                        if (startedPt)
+                        {
+                            sb.Append("h\n");
+                            any = true;
+                        }
                     }
                     if (any) sb.Append("f*\n");
                 }
@@ -1639,11 +1753,13 @@ namespace YunLi.Core
                 List<string> strings = new List<string>();
                 Dictionary<string, int> stringIndex = new Dictionary<string, int>(StringComparer.Ordinal);
                 StringBuilder sheet = new StringBuilder();
-                sheet.Append("<?xml version=\"1.0\" encoding=\"UTF-8\" standalone=\"yes\"?>\n<worksheet xmlns=\"http://schemas.openxmlformats.org/spreadsheetml/2006/main\"><sheetData>");
+                int totalRefs = 0;
+                sheet.Append("<?xml version=\"1.0\" encoding=\"UTF-8\" standalone=\"yes\"?>\n<worksheet xmlns=\"http://schemas.openxmlformats.org/spreadsheetml/2006/main\"><cols><col min=\"1\" max=\"").Append(Math.Max(1, headers.Count).ToString(Inv)).Append("\" width=\"22\" customWidth=\"1\"/></cols><sheetData>");
                 sheet.Append("<row r=\"1\">");
                 for (int c = 0; c < headers.Count; c++)
                 {
                     int idx = Intern(strings, stringIndex, headers[c]);
+                    totalRefs++;
                     sheet.Append("<c r=\"").Append(ColumnName(c)).Append("1\" t=\"s\"><v>").Append(idx.ToString(Inv)).Append("</v></c>");
                 }
                 sheet.Append("</row>");
@@ -1654,6 +1770,7 @@ namespace YunLi.Core
                     for (int c = 0; c < row.Length; c++)
                     {
                         int idx = Intern(strings, stringIndex, row[c]);
+                        totalRefs++;
                         sheet.Append("<c r=\"").Append(ColumnName(c)).Append((r + 2).ToString(Inv)).Append("\" t=\"s\"><v>")
                              .Append(idx.ToString(Inv)).Append("</v></c>");
                     }
@@ -1664,7 +1781,7 @@ namespace YunLi.Core
 
                 StringBuilder shared = new StringBuilder();
                 shared.Append("<?xml version=\"1.0\" encoding=\"UTF-8\" standalone=\"yes\"?>\n<sst xmlns=\"http://schemas.openxmlformats.org/spreadsheetml/2006/main\" count=\"")
-                      .Append(strings.Count.ToString(Inv)).Append("\" uniqueCount=\"").Append(strings.Count.ToString(Inv)).Append("\">");
+                      .Append(totalRefs.ToString(Inv)).Append("\" uniqueCount=\"").Append(strings.Count.ToString(Inv)).Append("\">");
                 for (int i = 0; i < strings.Count; i++)
                     shared.Append("<si><t xml:space=\"preserve\">").Append(EscapeXml(strings[i])).Append("</t></si>");
                 shared.Append("</sst>");
@@ -1719,7 +1836,8 @@ namespace YunLi.Core
                 {
                     Dictionary<string, object> item = items[i] as Dictionary<string, object>;
                     Size size = OutputSize(item, custom);
-                    string baseName = FormatFileName(template, DefName(item), Json.String(item, "displayText") ?? "", i + 1, i + 1, items.Length, size, format);
+                    bool aiPx = custom != null && Bool(custom, "enabled") && (Json.String(custom, "unit") ?? "mm") == "px";
+                    string baseName = FormatFileNameCore(template, DefName(item), Json.String(item, "displayText") ?? "", i + 1, i + 1, items.Length, size, format, aiPx);
                     string path = UniquePath(folder, baseName, format);
                     jobs.Add(new Dictionary<string, object> {
                         { "path", path },
@@ -1745,7 +1863,8 @@ namespace YunLi.Core
                     if (x > srcW) srcW = x;
                     if (y > srcH) srcH = y;
                 }
-                string baseName = FormatFileName(template, "Layout", "", 1, 1, items.Length, pageSize, format);
+                bool aiLayoutPx = custom != null && Bool(custom, "enabled") && (Json.String(custom, "unit") ?? "mm") == "px";
+                string baseName = FormatFileNameCore(template, "Layout", "", 1, 1, items.Length, pageSize, format, aiLayoutPx);
                 string path = UniquePath(folder, baseName, format);
                 jobs.Add(new Dictionary<string, object> {
                     { "path", path },

@@ -41,7 +41,7 @@ namespace YunLi.Core
 {
     internal static class Program
     {
-        public const string Version = "0.5.3";
+        public const string Version = "0.5.4";
 
         internal static string AipPath;
         internal static string HostPath;
@@ -209,10 +209,12 @@ namespace YunLi.Core
                 bool isAi = false;
                 try
                 {
-                    Process parent = Process.GetProcessById(parentPid);
-                    string exe = parent.MainModule.FileName;
-                    isAi = string.Equals(Path.GetFileName(exe), "Illustrator.exe",
-                        StringComparison.OrdinalIgnoreCase);
+                    using (Process parent = Process.GetProcessById(parentPid))
+                    {
+                        string exe = parent.MainModule.FileName;
+                        isAi = string.Equals(Path.GetFileName(exe), "Illustrator.exe",
+                            StringComparison.OrdinalIgnoreCase);
+                    }
                 }
                 catch (Exception) { }
                 if (!isAi) throw new Exception("Illustrator 启动信息无效。");
@@ -264,7 +266,7 @@ namespace YunLi.Core
             string zip = Path.Combine(aipDir, "YunLiAi.zip");
             string root = Path.Combine(
                 Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "YunLi");
-            string marker = Path.Combine(root, "models", "qwen2.5-vl-3b", "Qwen2.5-VL-3B-Instruct-Q4_K_M.gguf");
+            string marker = Path.Combine(root, ".ai-pack-ready");
             if (!File.Exists(zip) || File.Exists(marker)) return;
             Thread worker = new Thread((ThreadStart)delegate
             {
@@ -290,6 +292,7 @@ namespace YunLi.Core
                             File.Move(part, target);
                         }
                     }
+                    File.WriteAllText(marker, "ok", new UTF8Encoding(false));
                     Log("ai-pack extract done");
                 }
                 catch (Exception ex)
@@ -359,11 +362,17 @@ namespace YunLi.Core
                             s.CopyTo(fs);
                     }
                 }
-                // 发布模式: 把 WebView2 DLL 复制到 exe 目录,保证程序集与原生加载器可解析
+                // 发布模式: 把 WebView2 DLL 复制到 exe 目录(大小与时间一致时跳过，避免覆盖已加载 DLL 触发 IO 异常)
                 foreach (string dll in Directory.GetFiles(store, "*.dll"))
                 {
                     string dest = Path.Combine(baseDir, Path.GetFileName(dll));
-                    File.Copy(dll, dest, true);
+                    FileInfo srcInfo = new FileInfo(dll);
+                    FileInfo dstInfo = new FileInfo(dest);
+                    if (dstInfo.Exists && dstInfo.Length == srcInfo.Length &&
+                        dstInfo.LastWriteTimeUtc == srcInfo.LastWriteTimeUtc)
+                        continue;
+                    try { File.Copy(dll, dest, true); }
+                    catch (IOException) { if (!dstInfo.Exists) throw; }
                 }
                 File.WriteAllText(hashFile, fingerprint);
                 Log("payload-extracted " + store);
@@ -399,22 +408,27 @@ namespace YunLi.Core
             }
         }
 
+        private static readonly object LogGate = new object();
+
         public static void Log(string line)
         {
-            try
+            lock (LogGate)
             {
-                string dir = Path.Combine(
-                    Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData),
-                    "YunLi");
-                Directory.CreateDirectory(dir);
-                string path = Path.Combine(dir, "panel.log");
-                FileInfo fi = new FileInfo(path);
-                if (fi.Exists && fi.Length > 262144) File.Delete(path);
-                File.AppendAllText(path,
-                    DateTime.Now.ToString("yyyy-MM-dd HH:mm:ss.fff") + " " + Version + " " + line + "\r\n");
+                try
+                {
+                    string dir = Path.Combine(
+                        Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData),
+                        "YunLi");
+                    Directory.CreateDirectory(dir);
+                    string path = Path.Combine(dir, "panel.log");
+                    FileInfo fi = new FileInfo(path);
+                    if (fi.Exists && fi.Length > 262144) File.Delete(path);
+                    File.AppendAllText(path,
+                        DateTime.Now.ToString("yyyy-MM-dd HH:mm:ss.fff") + " " + Version + " " + line + "\r\n");
+                }
+                catch (IOException) { }
+                catch (UnauthorizedAccessException) { }
             }
-            catch (IOException) { }
-            catch (UnauthorizedAccessException) { }
         }
 
         // Qwen 兜底:server 模型低置信的行交给 VL 复识,换文字后置信压到 0.88 强制人工校对。
@@ -454,7 +468,13 @@ namespace YunLi.Core
                         (int)Math.Ceiling(Convert.ToDouble(line["height"], CultureInfo.InvariantCulture) * height));
                     long elapsed;
                     string paddle = (string)line["text"];
-                    string ai = AiEngine.RecognizeCrop(bitmap, crop, out elapsed);
+                    string ai;
+                    try { ai = AiEngine.RecognizeCrop(bitmap, crop, out elapsed); }
+                    catch (Exception ex)
+                    {
+                        Log("ai-rescue-error " + ex.Message);
+                        continue;
+                    }
                     calls++;
                     if (string.IsNullOrEmpty(ai) || ai == paddle) continue;
                     line["text"] = ai;
@@ -521,6 +541,12 @@ namespace YunLi.Core
             FormClosed += new FormClosedEventHandler(delegate(object s, FormClosedEventArgs e2)
             {
                 AiEngine.Shutdown();   // 兜底档子进程随核心退出
+                OcrEngine.Shutdown();
+                CleanWorks(null);
+                if (webView != null && !webView.IsDisposed)
+                {
+                    try { webView.Dispose(); } catch (Exception) { }
+                }
             });
         }
 
@@ -571,23 +597,39 @@ namespace YunLi.Core
             CoreWebView2Environment.CreateAsync(null, userData, null)
                 .ContinueWith(delegate(Task<CoreWebView2Environment> t)
                 {
+                    if (IsDisposed || webView == null || webView.IsDisposed) return;
                     if (t.IsFaulted)
                     {
                         Program.Log("webview2-env-error " + t.Exception);
                         ShowFallback("WebView2 环境创建失败。");
                         return;
                     }
-                    webView.EnsureCoreWebView2Async(t.Result);
+                    try
+                    {
+                        webView.EnsureCoreWebView2Async(t.Result).ContinueWith(delegate(Task initTask)
+                        {
+                            if (initTask.IsFaulted)
+                                Program.Log("webview2-ensure-error " + initTask.Exception.GetBaseException().Message);
+                        });
+                    }
+                    catch (Exception ex)
+                    {
+                        Program.Log("webview2-ensure-throw " + ex.Message);
+                    }
                 }, TaskScheduler.FromCurrentSynchronizationContext());
         }
 
         private void OnInitialized(object sender,
             CoreWebView2InitializationCompletedEventArgs e)
         {
+            if (!e.IsSuccess)
+            {
+                Program.Log("webview2-init-failed " + (e.InitializationException != null ? e.InitializationException.Message : "unknown"));
+                ShowFallback("WebView2 初始化失败。");
+                return;
+            }
             try
             {
-                try { YunLi.Core.Update.EnsureFontOcr(assets, null); }
-                catch (Exception ocrEx) { Program.Log("font-ocr-ensure " + ocrEx.Message); }
                 string webRoot = Path.GetFullPath(Path.Combine(assets, "web"));
                 // file:// 的 origin 是 null，识别用的 Worker / wasm 会被浏览器拒绝。
                 webView.CoreWebView2.SetVirtualHostNameToFolderMapping(
@@ -595,6 +637,12 @@ namespace YunLi.Core
                 webView.CoreWebView2.WebMessageReceived += OnWebMessage;
                 webView.CoreWebView2.Navigate("https://yunli.local/index.html");
                 Program.Log("webview2-ready");
+                string assetsCopy = assets;
+                Task.Run(delegate
+                {
+                    try { YunLi.Core.Update.EnsureFontOcr(assetsCopy, null); }
+                    catch (Exception ocrEx) { Program.Log("font-ocr-ensure " + ocrEx.Message); }
+                });
             }
             catch (Exception ex)
             {
@@ -631,7 +679,7 @@ namespace YunLi.Core
                 Program.Log("font-msg " + (json.Length > 100 ? json.Substring(0, 100) : json));
                 if (json[0] == '"')
                 {
-                    object boxed = new System.Web.Script.Serialization.JavaScriptSerializer()
+                    object boxed = new System.Web.Script.Serialization.JavaScriptSerializer { MaxJsonLength = 50331648 }
                         .DeserializeObject(json);
                     string inner = boxed as string;
                     if (inner != null)
@@ -705,7 +753,20 @@ namespace YunLi.Core
         private void Deliver(object body)
         {
             if (IsDisposed || !IsHandleCreated) return;
-            string encoded = Convert.ToBase64String(Encoding.UTF8.GetBytes(Json.Encode(body)));
+            string encoded;
+            try
+            {
+                encoded = Convert.ToBase64String(Encoding.UTF8.GetBytes(Json.Encode(body)));
+            }
+            catch (Exception ex)
+            {
+                Program.Log("deliver-encode " + ex.Message);
+                string fallbackId = "";
+                Dictionary<string, object> dict = body as Dictionary<string, object>;
+                if (dict != null) fallbackId = Json.String(dict, "id") ?? "";
+                string errJson = "{\"id\":" + Json.Encode(fallbackId) + ",\"ok\":false,\"error\":\"响应数据编码失败。\"}";
+                encoded = Convert.ToBase64String(Encoding.UTF8.GetBytes(errJson));
+            }
             string script = "window.__yunliDeliver&&window.__yunliDeliver('" + encoded + "')";
             Action run = delegate
             {
@@ -1125,14 +1186,27 @@ namespace YunLi.Core
                                     string tempTif = Json.String(job, "tempTif");
                                     string target = Json.String(job, "targetJpg");
                                     if (string.IsNullOrEmpty(tempTif) || string.IsNullOrEmpty(target)) continue;
+                                    if (tempDir != null)
+                                    {
+                                        string fullTmpDir = Path.GetFullPath(tempDir).TrimEnd(Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar) + Path.DirectorySeparatorChar;
+                                        if (!Path.GetFullPath(tempTif).StartsWith(fullTmpDir, StringComparison.OrdinalIgnoreCase))
+                                            throw new Exception("临时 TIFF 路径无效。");
+                                    }
                                     int ppi = 360;
                                     object ppiObj;
                                     if (job.TryGetValue("ppi", out ppiObj) && ppiObj != null)
                                     {
                                         try { ppi = Convert.ToInt32(ppiObj, CultureInfo.InvariantCulture); } catch (Exception) { ppi = 360; }
                                     }
-                                    ConvertTiffToJpeg(tempTif, target, ppi);
-                                    Program.Log("jpg-ok " + Path.GetFileName(target));
+                                    try
+                                    {
+                                        ConvertTiffToJpeg(tempTif, target, ppi);
+                                        Program.Log("jpg-ok " + Path.GetFileName(target));
+                                    }
+                                    finally
+                                    {
+                                        try { if (File.Exists(tempTif)) File.Delete(tempTif); } catch (Exception) { }
+                                    }
                                 }
                                 return (object)new Dictionary<string, object> {
                                     { "done", true }, { "count", dict.ContainsKey("count") ? dict["count"] : jobs.Length }
@@ -1286,7 +1360,7 @@ namespace YunLi.Core
                     }).ContinueWith(delegate(Task<object> task)
                     {
                         if (task.IsFaulted)
-                            Deliver(new Dictionary<string, object> { { "id", id }, { "ok", false }, { "error", task.Exception.InnerException.Message } });
+                            Deliver(new Dictionary<string, object> { { "id", id }, { "ok", false }, { "error", task.Exception.GetBaseException().Message } });
                         else
                             Deliver(new Dictionary<string, object> { { "id", id }, { "ok", true }, { "data", task.Result } });
                     });
@@ -1311,7 +1385,7 @@ namespace YunLi.Core
             {
                 var args = new Dictionary<string, object>(payload);
                 args["file"] = file;
-                var data = await Bridge().ExecuteTool("preview", args) as Dictionary<string, object>;
+                var data = await Bridge().ExecuteTool("preview", args).ConfigureAwait(false) as Dictionary<string, object>;
                 if (data == null || !File.Exists(file)) throw new Exception("画板预览未生成，请重试。");
                 if (new FileInfo(file).Length > 8 * 1024 * 1024) throw new Exception("画板预览过大，请重试。");
                 data["image"] = "data:image/png;base64," + Convert.ToBase64String(File.ReadAllBytes(file));
@@ -1319,7 +1393,7 @@ namespace YunLi.Core
             }
             finally
             {
-                try { File.Delete(file); Directory.Delete(dir); }
+                try { if (Directory.Exists(dir)) Directory.Delete(dir, true); }
                 catch (Exception ex) { Program.Log("preview-cleanup " + ex.Message); }
             }
         }
@@ -1336,20 +1410,64 @@ namespace YunLi.Core
             }
             if (decoder.Frames.Count == 0) throw new Exception("JPG 转码失败：临时 TIFF 没有图像帧。");
             WicBitmapFrame frame = decoder.Frames[0];
+            System.Windows.Media.Imaging.BitmapSource source = frame;
+            System.Windows.Media.PixelFormat fmt = frame.Format;
+            bool isCmyk = fmt == System.Windows.Media.PixelFormats.Cmyk32;
+            if (fmt != System.Windows.Media.PixelFormats.Cmyk32 &&
+                fmt != System.Windows.Media.PixelFormats.Gray8 &&
+                fmt != System.Windows.Media.PixelFormats.Bgr24)
+            {
+                System.Windows.Media.PixelFormat dstFmt = System.Windows.Media.PixelFormats.Bgr24;
+                if (fmt == System.Windows.Media.PixelFormats.Gray16 || fmt == System.Windows.Media.PixelFormats.Gray2 ||
+                    fmt == System.Windows.Media.PixelFormats.Gray4 || fmt == System.Windows.Media.PixelFormats.Gray32Float ||
+                    fmt == System.Windows.Media.PixelFormats.BlackWhite)
+                {
+                    dstFmt = System.Windows.Media.PixelFormats.Gray8;
+                }
+                else if (fmt.ToString().IndexOf("Cmyk", StringComparison.OrdinalIgnoreCase) >= 0)
+                {
+                    dstFmt = System.Windows.Media.PixelFormats.Cmyk32;
+                    isCmyk = true;
+                }
+                source = new System.Windows.Media.Imaging.FormatConvertedBitmap(frame, dstFmt, null, 0);
+            }
             WicBitmapMetadata metadata = new WicBitmapMetadata("jpg");
             // EXIF: 296 = ResolutionUnit(2 = 英寸), 282/283 = X/Y 分辨率
             metadata.SetQuery("/app1/ifd/{ushort=296}", (ushort)2);
             ulong packedPpi = ((ulong)1 << 32) | (ulong)(uint)ppi;
             metadata.SetQuery("/app1/ifd/{ushort=282}", packedPpi);
             metadata.SetQuery("/app1/ifd/{ushort=283}", packedPpi);
+            if (!isCmyk)
+            {
+                try
+                {
+                    metadata.SetQuery("/app0/{ushort=1}", (byte)1);
+                    metadata.SetQuery("/app0/{ushort=2}", (ushort)Math.Min(65535, ppi));
+                    metadata.SetQuery("/app0/{ushort=3}", (ushort)Math.Min(65535, ppi));
+                }
+                catch (Exception) { }
+            }
+            System.Collections.ObjectModel.ReadOnlyCollection<System.Windows.Media.ColorContext> colorContexts = null;
+            try { colorContexts = frame.ColorContexts; } catch (Exception) { colorContexts = null; }
             string targetFolder = Path.GetDirectoryName(targetJpg);
             if (!string.IsNullOrEmpty(targetFolder) && !Directory.Exists(targetFolder)) Directory.CreateDirectory(targetFolder);
+            string partJpg = targetJpg + ".tmp";
             WicJpegBitmapEncoder encoder = new WicJpegBitmapEncoder();
             encoder.QualityLevel = 98;
-            encoder.Frames.Add(WicBitmapFrame.Create(frame, null, metadata, frame.ColorContexts));
-            using (FileStream output = new FileStream(targetJpg, FileMode.Create, FileAccess.Write))
+            encoder.Frames.Add(WicBitmapFrame.Create(source, null, metadata, colorContexts));
+            try
             {
-                encoder.Save(output);
+                using (FileStream output = new FileStream(partJpg, FileMode.Create, FileAccess.Write))
+                {
+                    encoder.Save(output);
+                }
+                if (File.Exists(targetJpg)) File.Delete(targetJpg);
+                File.Move(partJpg, targetJpg);
+            }
+            catch
+            {
+                try { if (File.Exists(partJpg)) File.Delete(partJpg); } catch (Exception) { }
+                throw;
             }
         }
 
@@ -1398,8 +1516,10 @@ namespace YunLi.Core
 
         private void ScheduleHotReload()
         {
+            if (IsDisposed || !IsHandleCreated) return;
             Action trigger = delegate
             {
+                if (IsDisposed) return;
                 System.Windows.Forms.Timer timer = new System.Windows.Forms.Timer();
                 timer.Interval = 220;
                 timer.Tick += delegate
@@ -1411,8 +1531,13 @@ namespace YunLi.Core
                 };
                 timer.Start();
             };
-            if (InvokeRequired) BeginInvoke(trigger);
-            else trigger();
+            try
+            {
+                if (InvokeRequired) BeginInvoke(trigger);
+                else trigger();
+            }
+            catch (ObjectDisposedException) { }
+            catch (InvalidOperationException) { }
         }
 
         private void ShowFallback(string reason)
@@ -1453,6 +1578,9 @@ namespace YunLi.Core
         }
 
         [DllImport("user32.dll")]
+        private static extern uint GetWindowThreadProcessId(IntPtr hWnd, out uint lpdwProcessId);
+
+        [DllImport("user32.dll")]
         [return: MarshalAs(UnmanagedType.Bool)]
         private static extern bool IsWindow(IntPtr hWnd);
 
@@ -1467,7 +1595,17 @@ namespace YunLi.Core
 
         public static bool Available
         {
-            get { return Program.IpcHwnd != IntPtr.Zero && IsWindow(Program.IpcHwnd); }
+            get
+            {
+                if (Program.IpcHwnd == IntPtr.Zero || !IsWindow(Program.IpcHwnd)) return false;
+                if (Program.HostPid > 0)
+                {
+                    uint pid = 0;
+                    GetWindowThreadProcessId(Program.IpcHwnd, out pid);
+                    if ((int)pid != Program.HostPid) return false;
+                }
+                return true;
+            }
         }
 
         public static bool RequestReload()

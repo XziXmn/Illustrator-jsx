@@ -5,9 +5,9 @@
 <meta name="viewport" content="width=device-width,initial-scale=1">
 <meta http-equiv="Content-Security-Policy" content="default-src 'self'; img-src 'self' data:; style-src 'self'; script-src 'self' 'wasm-unsafe-eval'; worker-src 'self' blob:; connect-src 'self'; object-src 'none'">
 <title>YunLi 工具箱</title>
-<link rel="stylesheet" href="style.css?v=55">
-<link rel="stylesheet" href="font/style.css?v=52">
-<script src="js/theme-boot.js"></script>
+<link rel="stylesheet" href="style.css?v=57">
+<link rel="stylesheet" href="font/style.css?v=53">
+<script src="js/theme-boot.js?v=57"></script>
 </head>
 <body>
 <main id="view-home" class="page" aria-labelledby="home-title">
@@ -439,7 +439,7 @@
           <button id="bc-tab-data" class="secondary" type="button" role="tab" aria-selected="true" aria-controls="bc-panel-data">数据</button>
           <button id="bc-tab-style" class="secondary" type="button" role="tab" aria-selected="false" aria-controls="bc-panel-style" tabindex="-1">样式</button>
           <button id="bc-tab-extra" class="secondary" type="button" role="tab" aria-selected="false" aria-controls="bc-panel-extra" tabindex="-1">附加文字</button>
-          <button id="bc-tab-export" class="secondary" type="button" role="tab" aria-selected="false" aria-controls="bc-panel-export" tabindex="-1">导出</button>
+          <button id="bc-tab-export" class="secondary" type="button" role="tab" aria-selected="false" aria-controls="bc-panel-export" tabindex="-1">输出</button>
         </div>
 
         <div id="bc-panel-data" class="bc-tabpanel" role="tabpanel" aria-labelledby="bc-tab-data">
@@ -509,7 +509,7 @@
                 <span class="param-label">目标列 / 起始行</span>
                 <div class="bc-sep-group">
                   <select id="bc-table-col" aria-label="目标列"><option value="0">A 列（条码）</option><option value="1">B 列（品名）</option></select>
-                  <input id="bc-table-row" value="2" inputmode="numeric" aria-label="起始行">
+                  <input id="bc-table-row" value="1" inputmode="numeric" aria-label="起始行" title="数据起始行（首行表头已自动跳过）">
                 </div>
               </div>
               <div class="bc-inline-between">
@@ -736,8 +736,8 @@
                       <option value="{name}-{index:3}">码制-序号</option>
                       <option value="{data}">数据</option>
                       <option value="{name}-{data}">码制-数据</option>
-                      <option value="{date}-{index:3}">{日期-序号}</option>
-                      <option value="{data}-{size}">{数据-尺寸}</option>
+                      <option value="{date}-{index:3}">日期-序号</option>
+                      <option value="{data}-{size}">数据-尺寸</option>
                     </select>
                   </div>
                 </div>
@@ -755,7 +755,7 @@
       </div>
     </div>
   </div>
-  <div class="page-foot"><div class="page-actions"><p id="bc-foot-hint" class="hint">3 条 · CODE128 · 单黑K100</p><button id="bc-run" class="primary" type="button">生成到 AI</button></div></div>
+  <div class="page-foot"><div class="page-actions"><p id="bc-foot-hint" class="hint">纯矢量输出 · 样式单位 px，间距单位 mm</p><button id="bc-run" class="primary" type="button">生成到 AI</button></div></div>
 </main>
 <main id="view-fonts" class="page font-page" hidden><div class="page-scroll"><p class="status">请先构建项目以加载字体工具。</p></div></main>
 <dialog id="artboard-preview" class="artboard-preview" aria-labelledby="preview-title">
@@ -764,18 +764,18 @@
   <div id="preview-stage" class="preview-stage"><img id="preview-image" alt="画板内容" hidden></div>
   <div class="preview-foot"><span class="hint">画板内容预览</span><button id="preview-scale" class="secondary" type="button" disabled>原尺寸</button></div>
 </dialog>
-<script src="js/bridge.js?v=51"></script>
-<script src="js/tool-bridge.js?v=51"></script>
+<script src="js/bridge.js?v=57"></script>
+<script src="js/tool-bridge.js?v=57"></script>
 <script src="js/nav.js?v=51"></script>
-<script src="js/select.js?v=54"></script>
-<script src="js/update.js?v=51"></script>
-<script src="js/font-loader.js?v=52"></script>
+<script src="js/select.js?v=55"></script>
+<script src="js/update.js?v=57"></script>
+<script src="js/font-loader.js?v=53"></script>
 <script src="js/home.js?v=51"></script>
-<script src="js/export-preview.js?v=51"></script>
-<script src="js/tools.js?v=53"></script>
-<script src="js/pdf.js?v=51"></script>
-<script src="js/spot-tools.js?v=55"></script>
+<script src="js/export-preview.js?v=54"></script>
+<script src="js/tools.js?v=54"></script>
+<script src="js/pdf.js?v=57"></script>
+<script src="js/spot-tools.js?v=56"></script>
 <script src="js/vendor/bwip-js-min.js?v=53"></script>
-<script src="js/barcode.js?v=56"></script>
+<script src="js/barcode.js?v=57"></script>
 </body>
 </html>

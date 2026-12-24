@@ -5,8 +5,15 @@
   var next = 0;
   var pending = {};
   window.__yunliDeliver = function (encoded) {
-    var bytes = Uint8Array.from(atob(encoded), function (c) { return c.charCodeAt(0); });
-    var message = JSON.parse(new TextDecoder().decode(bytes));
+    var message;
+    try {
+      var bytes = Uint8Array.from(atob(encoded), function (c) { return c.charCodeAt(0); });
+      message = JSON.parse(new TextDecoder().decode(bytes));
+    } catch (e) {
+      if (window.console && console.error) console.error("YunLi deliver parse failed:", e);
+      return;
+    }
+    if (!message || typeof message !== "object") return;
     if (!message.id && message.eventType) {
       window.dispatchEvent(new CustomEvent("yunli:" + message.eventType, { detail: message.data || {} }));
       return;

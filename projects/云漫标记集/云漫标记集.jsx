@@ -389,7 +389,7 @@ if (typeof JSON !== "object") {
             "\t": "\\t",
             "\n": "\\n",
             "\f": "\\f",
-            "\r": "\r",
+            "\r": "\\r",
             "\"": "\\\"",
             "\\": "\\\\"
         };
@@ -1260,10 +1260,9 @@ if (myReturn == true && documentContextReady) {
         if (!markLayer) markLayer = addPrintMarkLayer(markLayerName, markRun);
         if (generateWhiteInk && !whiteLayer) {
             whiteLayer = addPrintMarkLayer(whiteLayerName, markRun);
-            whiteLayer.blendingMode = BlendModes.DARKEN;
         }
         doc.activeLayer = markLayer;
-        processColors = doc.swatches[1].color;
+        processColors = resolveRegistrationColor(doc);
 
         if (!runningInYunLi && targets.length >= 50) {
             alert("注意:页面数量超过 50 时需要较多的内存与较长的运行时间，请耐心等候。\n当出现 \"PARM\"错误时，请关掉一些不用的软件以释放可用内存！", "提示");
@@ -1288,8 +1287,8 @@ if (myReturn == true && documentContextReady) {
 
     params.lineWidthInputEnabled = lineWidthInput.enabled;
 
-    // 保存参数到本地文件
-    saveStoredParams(storageFile, params);
+    // 保存参数到本地文件（YunLi 面板嵌入模式不覆盖独立脚本配置）
+    if (!runningInYunLi) saveStoredParams(storageFile, params);
 } else if (myReturn == true) {
     if (runningInYunLi) throw new Error("当前没有可用文档，已取消生成。");
     alert("当前没有可用文档，已取消生成。", "错误");
@@ -1716,6 +1715,7 @@ function createMarkWithNumber(x, y, number, group, color) {
             createCircularReticleFourSidesArc(x, y, reticleLength * 0.33, reticleLength, group, color);
             break;
         default:
+            if (runningInYunLi) throw new Error("生成失败！");
             alert("生成失败！");
             break;
     }
@@ -1833,41 +1833,32 @@ function createCornerMark(x, y, radius, group) {
 }
 // 绘制对位线
 function createAlignmentLine(x, y, radius, group, g) {
-
-    // 绘制垂直线左边
-    var verticalAngularLineLeft = group.pathItems.add();
-    // 右边
-    var verticalAngularLineRight = group.pathItems.add();
-    // 绘制水平线上边
-    var horizontalAngularLineTop = group.pathItems.add();
-    // 下边
-    var horizontalAngularLineBottom = group.pathItems.add();
-
+    var pts = null;
     switch (g) {
-        case "left" : // 左边
-            verticalAngularLineLeft.setEntirePath([
+        case "left": // 左边
+            pts = [
                 [x + radius, y + radius],
                 [x + radius, y - radius - markOffset],
                 [x - radius, y - radius - markOffset],
                 [x + radius, y - radius - markOffset],
                 [x + radius, y - 3 * radius - ph - 2 * markOffset],
                 [x + radius, y - radius - ph - markOffset],
-                [x - radius, y - radius - ph - markOffset],
-            ]);
+                [x - radius, y - radius - ph - markOffset]
+            ];
             break;
-        case "right" :// 右边
-            verticalAngularLineRight.setEntirePath([
+        case "right": // 右边
+            pts = [
                 [x - radius, y + radius],
                 [x - radius, y - radius - markOffset],
                 [x + radius, y - radius - markOffset],
                 [x - radius, y - radius - markOffset],
                 [x - radius, y - 3 * radius - ph - 2 * markOffset],
                 [x - radius, y - radius - ph - markOffset],
-                [x + radius, y - radius - ph - markOffset],
-            ]);
+                [x + radius, y - radius - ph - markOffset]
+            ];
             break;
-        case "top" :// 上边
-            horizontalAngularLineTop.setEntirePath([
+        case "top": // 上边
+            pts = [
                 [x - radius, y - radius],
                 [x + radius + markOffset, y - radius],
                 [x + radius + markOffset, y + radius],
@@ -1876,10 +1867,10 @@ function createAlignmentLine(x, y, radius, group, g) {
                 [x + radius + markOffset + pw, y + radius],
                 [x + radius + markOffset + pw, y - radius],
                 [x + 3 * radius + 2 * markOffset + pw, y - radius]
-            ]);
+            ];
             break;
-        case "bottom" :// 下边
-            horizontalAngularLineBottom.setEntirePath([
+        case "bottom": // 下边
+            pts = [
                 [x - radius, y + radius],
                 [x + radius + markOffset, y + radius],
                 [x + radius + markOffset, y - radius],
@@ -1888,33 +1879,20 @@ function createAlignmentLine(x, y, radius, group, g) {
                 [x + radius + markOffset + pw, y - radius],
                 [x + radius + markOffset + pw, y + radius],
                 [x + 3 * radius + 2 * markOffset + pw, y + radius]
-            ]);
+            ];
             break;
         default:
-            alert("类型错误！")
-            break;
+            if (runningInYunLi) throw new Error("类型错误！");
+            alert("类型错误！");
+            return;
     }
 
-    verticalAngularLineLeft.stroked = true;
-    verticalAngularLineLeft.filled = false;
-    verticalAngularLineLeft.strokeWidth = strokeWidth;
-    verticalAngularLineLeft.strokeColor = processColors;
-
-    verticalAngularLineRight.stroked = true;
-    verticalAngularLineRight.filled = false;
-    verticalAngularLineRight.strokeWidth = strokeWidth;
-    verticalAngularLineRight.strokeColor = processColors;
-
-    horizontalAngularLineTop.stroked = true;
-    horizontalAngularLineTop.filled = false;
-    horizontalAngularLineTop.strokeWidth = strokeWidth;
-    horizontalAngularLineTop.strokeColor = processColors;
-
-    horizontalAngularLineBottom.stroked = true;
-    horizontalAngularLineBottom.filled = false;
-    horizontalAngularLineBottom.strokeWidth = strokeWidth;
-    horizontalAngularLineBottom.strokeColor = processColors;
-
+    var linePath = group.pathItems.add();
+    linePath.setEntirePath(pts);
+    linePath.stroked = true;
+    linePath.filled = false;
+    linePath.strokeWidth = strokeWidth;
+    linePath.strokeColor = processColors;
 }
 // 生成角线
 function createAngularLine(x, y, radius, group, g) {
@@ -1941,7 +1919,8 @@ function createAngularLine(x, y, radius, group, g) {
             horizontalAngularLine.setEntirePath([[x + radius, y + radius], [x - radius - markOffset, y + radius], [x - radius - markOffset, y - radius]]);
             break;
         default:
-            alert("类型错误！")
+            if (runningInYunLi) throw new Error("类型错误！");
+            alert("类型错误！");
             break;
     }
     verticalAngularLine.stroked = true;
@@ -3511,62 +3490,100 @@ function createCMYKColor(c, m, y, k) {
     color.black = k;
     return color;
 }
-// 判断专色是否存在的函数
-function spotColorExists(name) {
-    var swatches = app.activeDocument.swatches;
-    for (var i = 0; i < swatches.length; i++) {
-        var swatch = swatches[i];
-        if (swatch.color.typename === "SpotColor" && swatch.name === name) {
-            return true;
+// 安全获取套版色：按 ColorModel.REGISTRATION 查找，兜底 swatches[1]/swatches[0]/单黑 CMYK。
+function resolveRegistrationColor(targetDoc) {
+    var i;
+    try {
+        if (targetDoc && targetDoc.spots) {
+            for (i = 0; i < targetDoc.spots.length; i++) {
+                var sp = targetDoc.spots[i];
+                if (sp && sp.colorType === ColorModel.REGISTRATION) {
+                    var reg = new SpotColor();
+                    reg.spot = sp;
+                    reg.tint = 100;
+                    return reg;
+                }
+            }
         }
-    }
+    } catch (eRegSpot) {}
+    try {
+        if (targetDoc && targetDoc.swatches) {
+            for (i = 0; i < targetDoc.swatches.length; i++) {
+                var sw = targetDoc.swatches[i];
+                if (sw && sw.color && sw.color.typename === "SpotColor" && sw.color.spot &&
+                    sw.color.spot.colorType === ColorModel.REGISTRATION) {
+                    return sw.color;
+                }
+            }
+            if (targetDoc.swatches.length > 1) return targetDoc.swatches[1].color;
+            if (targetDoc.swatches.length > 0) return targetDoc.swatches[0].color;
+        }
+    } catch (eRegSw) {}
+    return CMYKColor(0, 0, 0, 100);
+}
+// 判断专色是否存在的函数（与 doc.spots.getByName 保持一致）
+function spotColorExists(name) {
+    try {
+        var spots = app.activeDocument.spots;
+        for (var i = 0; i < spots.length; i++) {
+            if (spots[i] && spots[i].name === name) return true;
+        }
+    } catch (eSp) {}
     return false;
 }
+function findClippingMaskItem(groupItem) {
+    if (!groupItem || !groupItem.pageItems) return null;
+    for (var k = 0; k < groupItem.pageItems.length; k++) {
+        var child = groupItem.pageItems[k];
+        if (!child) continue;
+        try {
+            if (child.typename === "PathItem" && child.clipping) return child;
+            if (child.typename === "CompoundPathItem" && child.pathItems && child.pathItems.length > 0 && child.pathItems[0].clipping) {
+                return child;
+            }
+            if (child.typename === "TextFrame" && child.textPath && child.textPath.clipping) return child;
+        } catch (eClipCheck) {}
+    }
+    if (groupItem.pathItems && groupItem.pathItems.length > 0) return groupItem.pathItems[0];
+    return null;
+}
+function readItemBoundsCopy(item, useVisible) {
+    var b = useVisible ? item.visibleBounds : item.geometricBounds;
+    return [b[0], b[1], b[2], b[3]];
+}
 function getBounds(obj) {
-    var selObj1 = new Array();
-    var selObj2 = new Array();
-    var vgb1 = new Array();
-    var vgb2 = new Array();
+    var vgb1 = [];
+    var vgb2 = [];
     var n = obj.length;
     if (n > 0) {
-        if (obj[0].typename == "GroupItem" && obj[0].clipped && obj[0].pageItems.length > 1) {
-            var clipObj = obj[0].pathItems[0].geometricBounds;
-            vgb1 = clipObj;
+        var useVis = !!cb6.value;
+        var mask0 = (obj[0].typename == "GroupItem" && obj[0].clipped && obj[0].pageItems.length > 1)
+            ? findClippingMaskItem(obj[0]) : null;
+        if (mask0) {
+            vgb1 = readItemBoundsCopy(mask0, false);
         } else {
-            selObj1 = obj[0];
-            if (cb6.value) {
-                vgb1 = selObj1.visibleBounds;
-            } else {
-                vgb1 = selObj1.geometricBounds;
-            }
+            vgb1 = readItemBoundsCopy(obj[0], useVis);
         }
         if (n > 1) {
             for (var i = 1; i < n; i += 1) {
-                selObj2 = obj[i];
-                if (obj[i].typename == "GroupItem" && obj[i].clipped && obj[i].pageItems.length > 1) {
-                    if (cb6.value) {
-                        vgb2 = obj[i].pathItems[0].visibleBounds;
-                    } else {
-                        vgb2 = obj[i].pathItems[0].geometricBounds;
-                    }
+                var maskI = (obj[i].typename == "GroupItem" && obj[i].clipped && obj[i].pageItems.length > 1)
+                    ? findClippingMaskItem(obj[i]) : null;
+                if (maskI) {
+                    vgb2 = readItemBoundsCopy(maskI, useVis);
                 } else {
-                    if (cb6.value) {
-                        vgb2 = selObj2.visibleBounds;
-                    } else {
-                        vgb2 = selObj2.geometricBounds;
-                    }
+                    vgb2 = readItemBoundsCopy(obj[i], useVis);
                 }
                 if (vgb1[0] > vgb2[0]) {
-                    vgb1[0] = vgb2[0]
+                    vgb1[0] = vgb2[0];
                 }
                 if (vgb1[1] < vgb2[1]) {
-                    vgb1[1] = vgb2[1]
+                    vgb1[1] = vgb2[1];
                 }
                 if (vgb1[2] < vgb2[2]) {
-                    vgb1[2] = vgb2[2]
+                    vgb1[2] = vgb2[2];
                 }
                 if (vgb1[3] > vgb2[3]) {
-                    vgb1[3] = vgb2[3]
+                    vgb1[3] = vgb2[3];
                 }
             }
         }

@@ -25,6 +25,7 @@
 #define WIN32_LEAN_AND_MEAN
 #include <windows.h>
 #include <shlobj.h>
+#include <stddef.h>
 #include <stdint.h>
 #include <wchar.h>
 #include <string.h>
@@ -86,9 +87,15 @@ struct AIMenuSuite {                      /* v11, 仅声明用到的槽位 */
 
 struct AIUnicodeStringSuite {             /* v10 */
     void *Initialize;                                              /* slot0 */
-    SPErr (*InitializeUTF16)(UStr *str, const unsigned short *utf16, int count);
+    SPErr (*InitializeUTF16)(UStr *str, const unsigned short *utf16, ptrdiff_t count);
     void *InitializeUTF32Char;                                     /* slot2 */
     SPErr (*Destroy)(UStr *str);                                   /* slot3 */
+};
+
+struct AIAppContextSuite {                /* v10, AIContext.h */
+    SPErr (*GetPlatformAppWindow)(HWND *appWindow);                /* slot0 */
+    SPErr (*PushAppContext)(SPPluginRef plugin, void **appContext);/* slot1 */
+    SPErr (*PopAppContext)(void *appContext);                      /* slot2 */
 };
 
 struct AIPanelSuite {                     /* v4, 槽位见 AIPanel.h */
@@ -135,6 +142,7 @@ static const char kSuiteMenu[]        = "AI Menu Suite";
 static const char kSuiteUString[]     = "AI Unicode String Suite";
 static const char kSuitePanel[]       = "AI Panel Suite";
 static const char kSuiteNotifier[]    = "AI Notifier Suite";
+static const char kSuiteAppContext[]  = "AI Context Suite";
 
 #define kNoErr              0
 #define kMissingBasicErr    ((SPErr)0x5041524D)  /* 'PARM' */
@@ -155,7 +163,7 @@ static const char kSuiteNotifier[]    = "AI Notifier Suite";
 
 #define YUNLI_SHELL_VERSION 2
 #ifndef YUNLI_BASE_VERSION
-#define YUNLI_BASE_VERSION  "0.5.3"
+#define YUNLI_BASE_VERSION  "0.5.4"
 #endif
 
 /* ---------------- 全局状态 ---------------- */
@@ -167,6 +175,7 @@ static struct {
     struct AIUnicodeStringSuite *ustr;
     struct AIPanelSuite *panelSuite;
     struct AINotifierSuite *notifierSuite;
+    struct AIAppContextSuite *ctxSuite;
     AINotifierHandle notifShutdown;
     AINotifierHandle notifSelChanged;
     AINotifierHandle notifPropChanged;
@@ -181,6 +190,8 @@ static struct {
     YunLiNativeInitFn nativeInit;
     YunLiNativeShutdownFn nativeShutdown;
     YunLiNativeHandleCopyDataFn nativeHandleCopyData;
+    int nativeBusy;
+    int pendingUnload;
     HWND msgWnd;              /* 隐藏消息窗:快捷键、IPC 与热重载轮询 */
     HHOOK keyboardHook;
     DWORD childPid;
@@ -205,11 +216,13 @@ static struct {
 /* ---------------- 日志: %LOCALAPPDATA%\YunLi\startup.log ---------------- */
 static void Log(const char *stage, long code)
 {
-    wchar_t path[MAX_PATH];
-    if (FAILED(SHGetFolderPathW(NULL, CSIDL_LOCAL_APPDATA, NULL, 0, path))) return;
-    lstrcatW(path, L"\\YunLi");
-    CreateDirectoryW(path, NULL);
-    lstrcatW(path, L"\\startup.log");
+    wchar_t base[MAX_PATH], dir[MAX_PATH], path[MAX_PATH];
+    if (FAILED(SHGetFolderPathW(NULL, CSIDL_LOCAL_APPDATA, NULL, 0, base))) return;
+    int dn = _snwprintf(dir, MAX_PATH, L"%s\\YunLi", base);
+    if (dn <= 0 || dn >= MAX_PATH) return;
+    CreateDirectoryW(dir, NULL);
+    int pn = _snwprintf(path, MAX_PATH, L"%s\\startup.log", dir);
+    if (pn <= 0 || pn >= MAX_PATH) return;
 
     SYSTEMTIME st; GetLocalTime(&st);
     HANDLE h = CreateFileW(path, FILE_APPEND_DATA, FILE_SHARE_READ, NULL,
@@ -217,9 +230,13 @@ static void Log(const char *stage, long code)
     if (h == INVALID_HANDLE_VALUE) return;
     char line[512];
     int n = _snprintf(line, sizeof(line),
-                      "%04u-%02u-%02u %02u:%02u:%02u.%03u %s code=0x%08lX\r\n",
+                      "%04u-%02u-%02u %02u:%02u:%02u.%03u %.380s code=0x%08lX\r\n",
                       st.wYear, st.wMonth, st.wDay, st.wHour, st.wMinute,
-                      st.wSecond, st.wMilliseconds, stage, code);
+                      st.wSecond, st.wMilliseconds, stage ? stage : "", code);
+    if (n < 0 || (size_t)n >= sizeof(line)) {
+        line[sizeof(line) - 1] = '\0';
+        n = (int)(sizeof(line) - 1);
+    }
     DWORD w = 0;
     WriteFile(h, line, (DWORD)n, &w, NULL);
     CloseHandle(h);
@@ -238,6 +255,11 @@ static SPErr AcquireAll(void)
     if (err) { Log("acquire-panel-4", err); return kMissingSuiteErr; }
     err = S.basic->AcquireSuite(kSuiteNotifier, 5, (const void **)&S.notifierSuite);
     if (err) { Log("acquire-notifier-5", err); return kMissingSuiteErr; }
+    err = S.basic->AcquireSuite(kSuiteAppContext, 10, (const void **)&S.ctxSuite);
+    if (err) {
+        S.ctxSuite = NULL;
+        Log("acquire-context-10-optional", err);
+    }
     return kNoErr;
 }
 
@@ -269,6 +291,8 @@ static BOOL SafeVersionA(const char *s)
     if (!s || !s[0]) return FALSE;
     size_t len = strlen(s);
     if (len > 48) return FALSE;
+    if (s[0] == '.' || s[len - 1] == '.') return FALSE;
+    if (strstr(s, "..") != NULL) return FALSE;
     for (size_t i = 0; i < len; i++) {
         char c = s[i];
         BOOL ok = (c >= '0' && c <= '9') || (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z')
@@ -283,9 +307,16 @@ static int CompareVerA(const char *a, const char *b)
     const char *pa = a ? a : "";
     const char *pb = b ? b : "";
     while (*pa || *pb) {
-        long va = 0, vb = 0;
-        while (*pa >= '0' && *pa <= '9') { va = va * 10 + (*pa - '0'); pa++; }
-        while (*pb >= '0' && *pb <= '9') { vb = vb * 10 + (*pb - '0'); pb++; }
+        unsigned long long va = 0, vb = 0;
+        int da = 0, db = 0;
+        while (*pa >= '0' && *pa <= '9') {
+            if (da < 18) { va = va * 10 + (unsigned long long)(*pa - '0'); da++; }
+            pa++;
+        }
+        while (*pb >= '0' && *pb <= '9') {
+            if (db < 18) { vb = vb * 10 + (unsigned long long)(*pb - '0'); db++; }
+            pb++;
+        }
         if (va != vb) return va < vb ? -1 : 1;
         while (*pa && *pa != '.') pa++;
         while (*pb && *pb != '.') pb++;
@@ -404,14 +435,11 @@ static void RollbackHotVersion(void)
 /* ---------------- 载荷与原生 DLL 定位/解包 ---------------- */
 static BOOL FindEnvFile(const wchar_t *fileName, wchar_t *out, DWORD cch)
 {
-    char env[MAX_PATH];
-    if (GetEnvironmentVariableA("YUNLI_PAYLOAD_DIR", env, MAX_PATH)) {
-        wchar_t wenv[MAX_PATH];
-        if (MultiByteToWideChar(CP_ACP, 0, env, -1, wenv, MAX_PATH) > 0) {
-            _snwprintf(out, cch, L"%s\\%s", wenv, fileName);
-            out[cch - 1] = 0;
-            if (FileExistsW(out)) return TRUE;
-        }
+    wchar_t wenv[MAX_PATH];
+    DWORD n = GetEnvironmentVariableW(L"YUNLI_PAYLOAD_DIR", wenv, MAX_PATH);
+    if (n > 0 && n < MAX_PATH) {
+        int written = _snwprintf(out, cch, L"%s\\%s", wenv, fileName);
+        if (written > 0 && (DWORD)written < cch && FileExistsW(out)) return TRUE;
     }
     return FALSE;
 }
@@ -440,25 +468,34 @@ static BOOL ExtractResource(int resId, const wchar_t *fileName, wchar_t *out, DW
     wchar_t hex[65] = {0};
     HMODULE bc = LoadLibraryW(L"bcrypt.dll");
     if (bc) {
-        typedef long (*OpenFn)(void **, const wchar_t *, unsigned long, unsigned long);
-        typedef long (*HashFn)(void *, void *, unsigned long, const unsigned char *,
-                               unsigned long, unsigned char *, unsigned long,
-                               unsigned long, unsigned long);
+        typedef long (*OpenFn)(void **, const wchar_t *, const wchar_t *, unsigned long);
+        typedef long (*CreateHashFn)(void *, void **, unsigned char *, unsigned long,
+                                     unsigned char *, unsigned long, unsigned long);
+        typedef long (*HashDataFn)(void *, unsigned char *, unsigned long, unsigned long);
+        typedef long (*FinishHashFn)(void *, unsigned char *, unsigned long, unsigned long);
+        typedef long (*DestroyHashFn)(void *);
         typedef long (*CloseFn)(void *, unsigned long);
         OpenFn op = (OpenFn)(void *)GetProcAddress(bc, "BCryptOpenAlgorithmProvider");
-        HashFn hs = (HashFn)(void *)GetProcAddress(bc, "BCryptHash");
+        CreateHashFn ch = (CreateHashFn)(void *)GetProcAddress(bc, "BCryptCreateHash");
+        HashDataFn hd = (HashDataFn)(void *)GetProcAddress(bc, "BCryptHashData");
+        FinishHashFn fh = (FinishHashFn)(void *)GetProcAddress(bc, "BCryptFinishHash");
+        DestroyHashFn dh = (DestroyHashFn)(void *)GetProcAddress(bc, "BCryptDestroyHash");
         CloseFn cl = (CloseFn)(void *)GetProcAddress(bc, "BCryptCloseAlgorithmProvider");
-        if (op && hs && cl) {
+        if (op && ch && hd && fh && dh && cl) {
             void *alg = NULL;
-            if (op(&alg, L"SHA256", 0, 0) == 0) {
-                unsigned char digest[32] = {0};
-                if (hs(alg, NULL, 0, (const unsigned char *)p, size,
-                       digest, 32, 0, 0) == 0) {
-                    static const wchar_t *d = L"0123456789abcdef";
-                    for (int i = 0; i < 32; i++) {
-                        hex[i * 2] = d[digest[i] >> 4];
-                        hex[i * 2 + 1] = d[digest[i] & 0xF];
+            if (op(&alg, L"SHA256", NULL, 0) == 0) {
+                void *hobj = NULL;
+                if (ch(alg, &hobj, NULL, 0, NULL, 0, 0) == 0) {
+                    unsigned char digest[32] = {0};
+                    if (hd(hobj, (unsigned char *)p, size, 0) == 0 &&
+                        fh(hobj, digest, 32, 0) == 0) {
+                        static const wchar_t *d = L"0123456789abcdef";
+                        for (int i = 0; i < 32; i++) {
+                            hex[i * 2] = d[digest[i] >> 4];
+                            hex[i * 2 + 1] = d[digest[i] & 0xF];
+                        }
                     }
+                    dh(hobj);
                 }
                 cl(alg, 0);
             }
@@ -470,18 +507,18 @@ static BOOL ExtractResource(int resId, const wchar_t *fileName, wchar_t *out, DW
     wchar_t base[MAX_PATH];
     if (FAILED(SHGetFolderPathW(NULL, CSIDL_LOCAL_APPDATA, NULL, 0, base))) return FALSE;
     wchar_t rootDir[MAX_PATH], dir[MAX_PATH];
-    _snwprintf(rootDir, MAX_PATH, L"%s\\YunLi", base);
-    rootDir[MAX_PATH - 1] = 0;
+    int rn = _snwprintf(rootDir, MAX_PATH, L"%s\\YunLi", base);
+    if (rn <= 0 || rn >= MAX_PATH) return FALSE;
     CreateDirectoryW(rootDir, NULL);
-    _snwprintf(dir, MAX_PATH, L"%s\\%s", rootDir, hex);
-    dir[MAX_PATH - 1] = 0;
+    int dn = _snwprintf(dir, MAX_PATH, L"%s\\%s", rootDir, hex);
+    if (dn <= 0 || dn >= MAX_PATH) return FALSE;
     CreateDirectoryW(dir, NULL);
 
     wchar_t tmp[MAX_PATH], finalp[MAX_PATH];
-    _snwprintf(tmp, MAX_PATH, L"%s\\%s.tmp", dir, fileName);
-    _snwprintf(finalp, MAX_PATH, L"%s\\%s", dir, fileName);
-    tmp[MAX_PATH - 1] = 0;
-    finalp[MAX_PATH - 1] = 0;
+    int tn = _snwprintf(tmp, MAX_PATH, L"%s\\%s.%lu.%lu.tmp", dir, fileName,
+                        (unsigned long)GetCurrentProcessId(), (unsigned long)GetTickCount());
+    int fn = _snwprintf(finalp, MAX_PATH, L"%s\\%s", dir, fileName);
+    if (tn <= 0 || tn >= MAX_PATH || fn <= 0 || fn >= MAX_PATH) return FALSE;
 
     /* 命中同 SHA-256 且大小一致的缓存文件时直接复用, 避免重复写入或文件占用冲突 */
     WIN32_FILE_ATTRIBUTE_DATA fad;
@@ -502,8 +539,17 @@ static BOOL ExtractResource(int resId, const wchar_t *fileName, wchar_t *out, DW
     CloseHandle(f);
     if (!ok) { DeleteFileW(tmp); Log("write-panel", GetLastError()); return FALSE; }
     if (!MoveFileExW(tmp, finalp, MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH)) {
+        DWORD moveErr = GetLastError();
         DeleteFileW(tmp);
-        Log("replace-panel", GetLastError());
+        if (GetFileAttributesExW(finalp, GetFileExInfoStandard, &fad) &&
+            !(fad.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) &&
+            fad.nFileSizeHigh == 0 && fad.nFileSizeLow == size) {
+            _snwprintf(out, cch, L"%s", finalp);
+            out[cch - 1] = 0;
+            Log("extract-cached-race", resId);
+            return TRUE;
+        }
+        Log("replace-panel", moveErr);
         return FALSE;
     }
     _snwprintf(out, cch, L"%s", finalp);
@@ -535,6 +581,12 @@ static BOOL ResolvePayloadFile(const wchar_t *fileName, int resId,
 /* ---------------- 可热插拔原生 SDK 模块 (YunLiNative.dll) ---------------- */
 static void UnloadNativeModule(void)
 {
+    if (S.nativeBusy > 0) {
+        S.pendingUnload = 1;
+        Log("native-unload-deferred", S.nativeBusy);
+        return;
+    }
+    S.pendingUnload = 0;
     if (S.nativeShutdown) S.nativeShutdown();
     S.nativeInit = NULL;
     S.nativeShutdown = NULL;
@@ -682,21 +734,44 @@ static SPErr ShowPanel(void);
 static void WINAPI OnPanelVisibilityChanged(AIPanelRef panel, int visible);
 static void WINAPI OnPanelClosed(AIPanelRef panel);
 
+static void CloseChildHandles(void);
+static void ReapDeadChild(void)
+{
+    if (!S.reloading && S.childProcess &&
+        WaitForSingleObject(S.childProcess, 0) == WAIT_OBJECT_0) {
+        CloseChildHandles();
+        S.childWindow = NULL;
+    }
+}
+
 static LRESULT CALLBACK HiddenWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
 {
-    if (msg == WM_YUNLI_SHOW) { ShowPanel(); return 0; }
-    if (msg == WM_YUNLI_RELOAD) { BeginReload(); return 0; }
-    if (msg == WM_TIMER && wp == DOCK_TIMER_ID) { TryDock(); return 0; }
-    if (msg == WM_TIMER && wp == REFIT_TIMER_ID) {
-        KillTimer(hwnd, REFIT_TIMER_ID);
-        FitDock();
+    if (msg == WM_YUNLI_SHOW || msg == WM_YUNLI_RELOAD ||
+        (msg == WM_TIMER && (wp == DOCK_TIMER_ID || wp == REFIT_TIMER_ID || wp == RELOAD_TIMER_ID))) {
+        void *appCtx = NULL;
+        BOOL pushed = FALSE;
+        if (S.ctxSuite && S.ctxSuite->PushAppContext && S.ctxSuite->PopAppContext && S.self) {
+            pushed = (S.ctxSuite->PushAppContext(S.self, &appCtx) == 0 && appCtx != NULL);
+        }
+        if (msg == WM_YUNLI_SHOW) ShowPanel();
+        else if (msg == WM_YUNLI_RELOAD) BeginReload();
+        else if (wp == DOCK_TIMER_ID) TryDock();
+        else if (wp == REFIT_TIMER_ID) {
+            KillTimer(hwnd, REFIT_TIMER_ID);
+            FitDock();
+        } else if (wp == RELOAD_TIMER_ID) TryFinishReload();
+        if (pushed) S.ctxSuite->PopAppContext(appCtx);
         return 0;
     }
-    if (msg == WM_TIMER && wp == RELOAD_TIMER_ID) { TryFinishReload(); return 0; }
     if (msg == WM_COPYDATA && lp) {
+        if (S.shuttingDown || S.reloading) return FALSE;
         if (!S.nativeHandleCopyData) LoadNativeModule();
         if (S.nativeHandleCopyData) {
-            return S.nativeHandleCopyData((const COPYDATASTRUCT *)lp) ? TRUE : FALSE;
+            S.nativeBusy++;
+            BOOL ok = S.nativeHandleCopyData((const COPYDATASTRUCT *)lp);
+            S.nativeBusy--;
+            if (S.nativeBusy == 0 && S.pendingUnload) UnloadNativeModule();
+            return ok ? TRUE : FALSE;
         }
         return FALSE;
     }
@@ -836,7 +911,7 @@ static void TryFinishReload(void)
 
     LoadNativeModule();
     if (S.panel && S.panelSuite) {
-        if (!S.panelWindow) S.panelSuite->GetPlatformWindow(S.panel, &S.panelWindow);
+        S.panelSuite->GetPlatformWindow(S.panel, &S.panelWindow);
         if (StartPayload()) BeginDock();
     }
     Log("hot-reload-done", S.usingHot);
@@ -844,6 +919,9 @@ static void TryFinishReload(void)
 
 static void DockChild(void)
 {
+    if (S.panel && S.panelSuite) {
+        S.panelSuite->GetPlatformWindow(S.panel, &S.panelWindow);
+    }
     struct FindChildCtx ctx;
     ctx.pid = S.childPid;
     ctx.hwnd = NULL;
@@ -871,8 +949,8 @@ static void RollbackAndRestart(const char *reason)
         CloseChildHandles();
     }
     S.childWindow = NULL;
-    if (S.usingHot && !S.rollbackAttempted) {
-        S.rollbackAttempted = 1;
+    if (S.usingHot && S.rollbackAttempted < 2) {
+        S.rollbackAttempted++;
         RollbackHotVersion();
         LoadNativeModule();
         if (StartPayload()) {
@@ -947,12 +1025,9 @@ static SPErr ShowPanel(void)
     SPErr err = EnsurePanel();
     if (err) return err;
     /* 核心进程异常退出后,再次显示面板应当重新拉起。 */
-    if (!S.reloading && S.childProcess && WaitForSingleObject(S.childProcess, 0) == WAIT_OBJECT_0) {
-        CloseChildHandles();
-        S.childWindow = NULL;
-    }
+    ReapDeadChild();
     S.panelSuite->Show(S.panel, 1);
-    if (!S.panelWindow) S.panelSuite->GetPlatformWindow(S.panel, &S.panelWindow);
+    S.panelSuite->GetPlatformWindow(S.panel, &S.panelWindow);
     if (!S.reloading && !S.childWindow) {
         if (!S.childProcess && !StartPayload()) return kMissingSuiteErr;
         BeginDock();
@@ -967,8 +1042,9 @@ static void WINAPI OnPanelVisibilityChanged(AIPanelRef panel, int visible)
     (void)panel;
     if (S.shuttingDown || !visible) return;
     SavePanelVisible(1);
+    ReapDeadChild();
     /* 工作区恢复出面板时不经过菜单,这里补启动核心并停靠。 */
-    if (!S.panelWindow) S.panelSuite->GetPlatformWindow(S.panel, &S.panelWindow);
+    S.panelSuite->GetPlatformWindow(S.panel, &S.panelWindow);
     if (!S.reloading && !S.childWindow && !S.childProcess && StartPayload()) BeginDock();
     else if (S.childWindow) {
         FitDock();
@@ -987,7 +1063,6 @@ static void WINAPI OnPanelClosed(AIPanelRef panel)
 static void Cleanup(void)
 {
     S.shuttingDown = 1;
-    UnloadNativeModule();
     if (S.msgWnd) {
         KillTimer(S.msgWnd, DOCK_TIMER_ID);
         KillTimer(S.msgWnd, REFIT_TIMER_ID);
@@ -995,17 +1070,25 @@ static void Cleanup(void)
         DestroyWindow(S.msgWnd);
         S.msgWnd = NULL;
     }
+    UnloadNativeModule();
     if (S.keyboardHook) {
         UnhookWindowsHookEx(S.keyboardHook);
         S.keyboardHook = NULL;
     }
     if (S.childWindow) {
-        SetParent(S.childWindow, NULL);
-        ShowWindow(S.childWindow, SW_HIDE);
+        PostMessageW(S.childWindow, WM_CLOSE, 0, 0);
+        if (S.childProcess) WaitForSingleObject(S.childProcess, 400);
+        if (IsWindow(S.childWindow)) {
+            SetParent(S.childWindow, NULL);
+            ShowWindow(S.childWindow, SW_HIDE);
+        }
         S.childWindow = NULL;
     }
     if (S.childProcess) {
-        TerminateProcess(S.childProcess, 0);
+        if (WaitForSingleObject(S.childProcess, 0) != WAIT_OBJECT_0) {
+            TerminateProcess(S.childProcess, 0);
+            WaitForSingleObject(S.childProcess, 500);
+        }
         CloseChildHandles();
     }
     if (S.panel && S.panelSuite) {

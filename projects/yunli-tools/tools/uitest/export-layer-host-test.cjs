@@ -438,4 +438,80 @@ const plain = (v) => JSON.parse(JSON.stringify(v));
   }
 }
 
+// 8. 大小写重名图层不覆盖、四色灰度同工艺名不覆盖、异常关闭 logFile
+{
+  const env = createHostEnv({ activeArtboard: 0 });
+  try {
+    let closedLogs = 0;
+    const origOpen = env.context.File.prototype.open;
+    const origClose = env.context.File.prototype.close;
+    env.context.File.prototype.open = function () { return origOpen.apply(this, arguments); };
+    env.context.File.prototype.close = function () { closedLogs++; return origClose.apply(this, arguments); };
+    env.layerState[0].name = "Layer";
+    env.layerState[1].name = "layer";
+    env.context.$.global.YUNLI_EXPORT = {
+      folder: env.outDir,
+      log: true,
+      carryLayers: [],
+      cmyk: { ppi: 360, antialias: "优化文字", lzw: true, boards: [{ index: 0, name: "正面", process: "烫金" }] },
+      gray: { ppi: 360, antialias: "优化文字", lzw: true, boards: [{ index: 1, name: "背面", process: "烫金" }] },
+      layerExport: {
+        format: "tif",
+        ppi: 360,
+        antialias: "优化文字",
+        scope: "0",
+        layers: [
+          { index: 0, name: "Layer", color: "cmyk" },
+          { index: 1, name: "layer", color: "gray" }
+        ]
+      }
+    };
+    vm.runInNewContext(exportCode, env.context);
+    const names = env.exportCalls.map((c) => path.basename(c.file));
+    const uniqueNames = new Set(names);
+    assert.equal(uniqueNames.size, names.length, "输出文件名不得冲突覆盖: " + names.join(", "));
+    assert.ok(names.some((n) => n.endsWith("_烫金_gray.tif")), "同工艺灰度应追加 _gray");
+    assert.ok(closedLogs >= 1, "logFile 必须在 finally 中关闭");
+  } finally {
+    env.cleanup();
+  }
+}
+
+// 9. dispatch.jsx spotSelectRun 必须遍历嵌套子图层
+{
+  const subPath = {
+    typename: "PathItem",
+    hidden: false,
+    locked: false,
+    guides: false,
+    clipping: false,
+    filled: true,
+    stroked: false,
+    selected: false,
+    fillColor: { typename: "SpotColor", spot: { name: "白墨" }, tint: 50 }
+  };
+  const subLayer = { typename: "Layer", name: "子层", visible: true, locked: false, pageItems: [subPath], layers: [] };
+  const topLayer = { typename: "Layer", name: "父层", visible: true, locked: false, pageItems: [], layers: [subLayer] };
+  subLayer.parent = topLayer;
+  subPath.layer = subLayer;
+  subPath.parent = subLayer;
+  const sdoc = {
+    name: "子层测试.ai",
+    layers: [topLayer],
+    spots: [{ name: "白墨", colorType: "SPOT" }],
+    selection: null
+  };
+  const sctx = {
+    app: { documents: [sdoc], activeDocument: sdoc },
+    ColorModel: { REGISTRATION: "REGISTRATION", SPOT: "SPOT" }
+  };
+  vm.runInNewContext(dispatchCode, sctx);
+  const res = JSON.parse(sctx.YunLiTools.dispatch("spotSelectRun", encodeURIComponent(JSON.stringify({
+    spot: "白墨", mode: "eq", percent: 50, matchFill: true, matchStroke: false
+  }))));
+  assert.equal(res.ok, true);
+  assert.equal(res.data.matched, 1, "应命中嵌套子图层对象");
+  assert.equal(subPath.selected, true);
+}
+
 console.log("按图层导出与常驻图层离线宿主测试通过");

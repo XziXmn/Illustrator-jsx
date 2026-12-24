@@ -50,9 +50,20 @@
 
   function commitOption(select, opt) {
     if (!opt || opt.disabled) return;
-    var changed = select.value !== opt.value;
-    if (nativeValueDesc && nativeValueDesc.set) nativeValueDesc.set.call(select, opt.value);
-    else select.value = opt.value;
+    var oldIdx = select.selectedIndex;
+    var targetIdx = -1;
+    for (var i = 0; i < select.options.length; i++) {
+      if (select.options[i] === opt) { targetIdx = i; break; }
+    }
+    var changed = targetIdx >= 0 ? (oldIdx !== targetIdx) : (select.value !== opt.value);
+    if (targetIdx >= 0) {
+      if (nativeIndexDesc && nativeIndexDesc.set) nativeIndexDesc.set.call(select, targetIdx);
+      else opt.selected = true;
+    } else if (nativeValueDesc && nativeValueDesc.set) {
+      nativeValueDesc.set.call(select, opt.value);
+    } else {
+      select.value = opt.value;
+    }
     syncLabel(select);
     closeMenu(true);
     if (changed) select.dispatchEvent(new Event("change", { bubbles: true }));
@@ -208,9 +219,15 @@
     select._ylWrap = wrap;
     select.classList.add("yl-native-select");
 
-    // 拦截用户鼠标和键盘打开原生系统菜单，改用统一弹层
+    // 拦截用户鼠标和触控打开原生系统菜单，改用统一弹层
     select.addEventListener("mousedown", function (ev) {
       if (ev.button !== 0 || select.disabled) return;
+      ev.preventDefault();
+      select.focus();
+      openMenu(wrap);
+    });
+    select.addEventListener("pointerdown", function (ev) {
+      if (ev.pointerType === "mouse" || select.disabled) return;
       ev.preventDefault();
       select.focus();
       openMenu(wrap);
@@ -249,7 +266,16 @@
     select.addEventListener("change", function () { syncLabel(select); });
 
     // 监听动态填充 option、禁用/隐藏状态切换
-    var selfObs = new MutationObserver(function () { syncLabel(select); });
+    var selfObs = new MutationObserver(function (records) {
+      syncLabel(select);
+      if (activeWrap === wrap) {
+        var listChanged = false;
+        for (var k = 0; k < records.length; k++) {
+          if (records[k].type === "childList") { listChanged = true; break; }
+        }
+        if (listChanged) closeMenu(false);
+      }
+    });
     selfObs.observe(select, { childList: true, subtree: true, attributes: true, attributeFilter: ["disabled", "hidden"] });
     syncLabel(select);
   }

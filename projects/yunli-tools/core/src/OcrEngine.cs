@@ -61,28 +61,53 @@ namespace YunLi.Core
 			catch (UnauthorizedAccessException) { return false; }
 		}
 
+		public static void Shutdown()
+		{
+			lock (Gate)
+			{
+				if (detSession != null) { try { detSession.Dispose(); } catch (Exception) { } detSession = null; }
+				if (recSession != null) { try { recSession.Dispose(); } catch (Exception) { } recSession = null; }
+				dict = null;
+				engineDir = null;
+			}
+		}
+
 		private static void EnsureEngine(string assets)
 		{
 			lock (Gate)
 			{
-				if (detSession != null) return;
+				if (detSession != null && recSession != null && dict != null) return;
 				string dir = ResolveServerDir(assets);
 				if (dir == null) throw new Exception("缺少本地 OCR 模型文件。");
-				detSession = new InferenceSession(Path.Combine(dir, "det.onnx"));
-				recSession = new InferenceSession(Path.Combine(dir, "rec.onnx"));
-				List<string> tokens = new List<string>();
-				using (StreamReader reader = new StreamReader(Path.Combine(dir, "dict.txt"), Encoding.UTF8))
+				InferenceSession localDet = null;
+				InferenceSession localRec = null;
+				try
 				{
-					string line;
-					while ((line = reader.ReadLine()) != null)
+					localDet = new InferenceSession(Path.Combine(dir, "det.onnx"));
+					localRec = new InferenceSession(Path.Combine(dir, "rec.onnx"));
+					List<string> tokens = new List<string>();
+					using (StreamReader reader = new StreamReader(Path.Combine(dir, "dict.txt"), Encoding.UTF8))
 					{
-						if (line.Length > 0) tokens.Add(line);
+						string line;
+						while ((line = reader.ReadLine()) != null)
+						{
+							if (line.Length > 0) tokens.Add(line);
+						}
 					}
+					tokens.Insert(0, "");   // CTC blank = 类目 0
+					tokens.Add(" ");        // use_space_char
+					dict = tokens.ToArray();
+					engineDir = dir;
+					detSession = localDet;
+					recSession = localRec;
+					localDet = null;
+					localRec = null;
 				}
-				tokens.Insert(0, "");   // CTC blank = 类目 0
-				tokens.Add(" ");        // use_space_char
-				dict = tokens.ToArray();
-				engineDir = dir;
+				finally
+				{
+					if (localDet != null) { try { localDet.Dispose(); } catch (Exception) { } }
+					if (localRec != null) { try { localRec.Dispose(); } catch (Exception) { } }
+				}
 			}
 		}
 
@@ -102,84 +127,94 @@ namespace YunLi.Core
 			string[] texts;
 			double[] confs;
 			List<int[]>[] charMaps;
-			using (Bitmap source = new Bitmap(imagePath))
+			List<object> lines = new List<object>();
+			try
 			{
-				width = source.Width;
-				height = source.Height;
-				gray = ToGray(source);
-				boxes = Detect(source);
-				foreach (Box box in boxes)
+				using (Bitmap source = new Bitmap(imagePath))
 				{
-					crops.Add(source.Clone(new Rectangle(box.X0, box.Y0, box.X1 - box.X0, box.Y1 - box.Y0), PixelFormat.Format32bppArgb));
-					thumbs.Add(Thumb(source, box));
-				}
-			}
-			int count = boxes.Count;
-			texts = new string[count];
-			confs = new double[count];
-			charMaps = new List<int[]>[count];
-			System.Threading.Tasks.Parallel.For(0, count, delegate(int i)
-			{
-				try
-				{
-					RecognizeBitmap(crops[i], out texts[i], out confs[i], out charMaps[i]);
-					if (charMaps[i] != null)
+					width = source.Width;
+					height = source.Height;
+					gray = ToGray(source);
+					boxes = Detect(source);
+					foreach (Box box in boxes)
 					{
-						foreach (int[] c in charMaps[i])
+						crops.Add(source.Clone(new Rectangle(box.X0, box.Y0, box.X1 - box.X0, box.Y1 - box.Y0), PixelFormat.Format32bppArgb));
+						thumbs.Add(Thumb(source, box));
+					}
+				}
+				int count = boxes.Count;
+				texts = new string[count];
+				confs = new double[count];
+				charMaps = new List<int[]>[count];
+				System.Threading.Tasks.ParallelOptions popts = new System.Threading.Tasks.ParallelOptions
+				{
+					MaxDegreeOfParallelism = Math.Max(1, Math.Min(4, Environment.ProcessorCount / 2))
+				};
+				System.Threading.Tasks.Parallel.For(0, count, popts, delegate(int i)
+				{
+					try
+					{
+						RecognizeBitmap(crops[i], out texts[i], out confs[i], out charMaps[i]);
+						if (charMaps[i] != null)
 						{
-							c[2] += boxes[i].X0;
-							c[3] += boxes[i].X0;
+							foreach (int[] c in charMaps[i])
+							{
+								c[2] += boxes[i].X0;
+								c[3] += boxes[i].X0;
+							}
 						}
 					}
-				}
-				catch (Exception) { texts[i] = null; }
-			});
-			List<object> lines = new List<object>();
-			for (int i = 0; i < count; i++)
-			{
-				Box box = boxes[i];
-				crops[i].Dispose();
-				string text = texts[i];
-				if (string.IsNullOrEmpty(text)) { thumbs[i].Dispose(); continue; }
-				double confidence = confs[i];
-				List<int[]> chars = charMaps[i] ?? new List<int[]>();
-				Dictionary<string, object> line = new Dictionary<string, object>();
-				line["text"] = text;
-				line["confidence"] = confidence;
-				line["x"] = box.X0 / (double)width;
-				line["y"] = 1.0 - box.Y1 / (double)height;
-				line["width"] = (box.X1 - box.X0) / (double)width;
-				line["height"] = (box.Y1 - box.Y0) / (double)height;
-				line["angle"] = 0.0;
-				line["alternatives"] = new object[0];
-				using (MemoryStream ms = new MemoryStream())
+					catch (Exception) { texts[i] = null; }
+				});
+				for (int i = 0; i < count; i++)
 				{
-					thumbs[i].Save(ms, ImageFormat.Png);
-					line["preview"] = Convert.ToBase64String(ms.ToArray());
-				}
-				thumbs[i].Dispose();
-				line["method"] = "paddle-ocr-v5-server-native";
-				line["stable"] = confidence >= 0.9;
-				line["ocrAgreed"] = false;
-				line["languages"] = new object[] { "zh", "en" };
-				int[] ink = InkRect(gray, width, height, box);
-				if (ink != null)
-				{
-					line["inkX"] = ink[0] / (double)width;
-					line["inkY"] = 1.0 - ink[3] / (double)height;
-					line["inkWidth"] = (ink[2] - ink[0]) / (double)width;
-					line["inkHeight"] = (ink[3] - ink[1]) / (double)height;
-				}
-				if (chars.Count > 0)
-				{
-					List<object> mapped = new List<object>();
-					foreach (int[] c in chars)
+					Box box = boxes[i];
+					string text = texts[i];
+					if (string.IsNullOrEmpty(text)) continue;
+					double confidence = confs[i];
+					List<int[]> chars = charMaps[i] ?? new List<int[]>();
+					Dictionary<string, object> line = new Dictionary<string, object>();
+					line["text"] = text;
+					line["confidence"] = confidence;
+					line["x"] = box.X0 / (double)width;
+					line["y"] = 1.0 - box.Y1 / (double)height;
+					line["width"] = (box.X1 - box.X0) / (double)width;
+					line["height"] = (box.Y1 - box.Y0) / (double)height;
+					line["angle"] = 0.0;
+					line["alternatives"] = new object[0];
+					using (MemoryStream ms = new MemoryStream())
 					{
-						mapped.Add(new object[] { c[0], c[1], c[2] / (double)width, c[3] / (double)width });
+						thumbs[i].Save(ms, ImageFormat.Png);
+						line["preview"] = Convert.ToBase64String(ms.ToArray());
 					}
-					line["chars"] = mapped;
+					line["method"] = "paddle-ocr-v5-server-native";
+					line["stable"] = confidence >= 0.9;
+					line["ocrAgreed"] = false;
+					line["languages"] = new object[] { "zh", "en" };
+					int[] ink = InkRect(gray, width, height, box);
+					if (ink != null)
+					{
+						line["inkX"] = ink[0] / (double)width;
+						line["inkY"] = 1.0 - ink[3] / (double)height;
+						line["inkWidth"] = (ink[2] - ink[0]) / (double)width;
+						line["inkHeight"] = (ink[3] - ink[1]) / (double)height;
+					}
+					if (chars.Count > 0)
+					{
+						List<object> mapped = new List<object>();
+						foreach (int[] c in chars)
+						{
+							mapped.Add(new object[] { c[0], c[1], c[2] / (double)width, c[3] / (double)width });
+						}
+						line["chars"] = mapped;
+					}
+					lines.Add(line);
 				}
-				lines.Add(line);
+			}
+			finally
+			{
+				for (int i = 0; i < crops.Count; i++) { if (crops[i] != null) crops[i].Dispose(); }
+				for (int i = 0; i < thumbs.Count; i++) { if (thumbs[i] != null) thumbs[i].Dispose(); }
 			}
 			List<object> sorted = lines
 				.OrderByDescending(delegate(object o) { return Convert.ToDouble(((Dictionary<string, object>)o)["y"], CultureInfo.InvariantCulture); })
@@ -206,146 +241,137 @@ namespace YunLi.Core
 			int height;
 			byte[] gray;
 			byte[] ink;
+			List<object> lines = new List<object>();
 			using (Bitmap source = new Bitmap(imagePath))
 			{
 				width = source.Width;
 				height = source.Height;
 				gray = ToGray(source);
-			}
-			List<byte> border = new List<byte>();
-			for (int x = 0; x < width; x++)
-			{
-				border.Add(gray[x]);
-				border.Add(gray[(height - 1) * width + x]);
-			}
-			for (int y = 0; y < height; y++)
-			{
-				border.Add(gray[y * width]);
-				border.Add(gray[y * width + width - 1]);
-			}
-			border.Sort();
-			byte bg = border[border.Count / 2];
-			int contrast = 0;
-			for (int i = 0; i < gray.Length; i++)
-			{
-				int d = Math.Abs(gray[i] - bg);
-				if (d > contrast) contrast = d;
-			}
-			int threshold = Math.Max(40, contrast / 2);
-			ink = new byte[width * height];
-			int[] colCount = new int[width];
-			for (int y = 0; y < height; y++)
-			{
+				List<byte> border = new List<byte>();
 				for (int x = 0; x < width; x++)
 				{
-					if (Math.Abs(gray[y * width + x] - bg) > threshold)
+					border.Add(gray[x]);
+					border.Add(gray[(height - 1) * width + x]);
+				}
+				for (int y = 0; y < height; y++)
+				{
+					border.Add(gray[y * width]);
+					border.Add(gray[y * width + width - 1]);
+				}
+				border.Sort();
+				byte bg = border[border.Count / 2];
+				int contrast = 0;
+				for (int i = 0; i < gray.Length; i++)
+				{
+					int d = Math.Abs(gray[i] - bg);
+					if (d > contrast) contrast = d;
+				}
+				int threshold = Math.Max(40, contrast / 2);
+				ink = new byte[width * height];
+				int[] colCount = new int[width];
+				for (int y = 0; y < height; y++)
+				{
+					for (int x = 0; x < width; x++)
 					{
-						ink[y * width + x] = 1;
-						colCount[x]++;
+						if (Math.Abs(gray[y * width + x] - bg) > threshold)
+						{
+							ink[y * width + x] = 1;
+							colCount[x]++;
+						}
 					}
 				}
-			}
-			// 墨迹列段;间隙小于较宽一侧 25% 的并成一列
-			List<int[]> runs = new List<int[]>();
-			int runStart = -1;
-			for (int x = 0; x <= width; x++)
-			{
-				if (x < width && colCount[x] > 0)
+				List<int[]> runs = new List<int[]>();
+				int runStart = -1;
+				for (int x = 0; x <= width; x++)
 				{
-					if (runStart < 0) runStart = x;
-				}
-				else if (runStart >= 0)
-				{
-					runs.Add(new int[] { runStart, x - 1 });
-					runStart = -1;
-				}
-			}
-			List<int[]> merged = new List<int[]>();
-			foreach (int[] r in runs)
-			{
-				int[] last = merged.Count > 0 ? merged[merged.Count - 1] : null;
-				int gap = last != null ? r[0] - last[1] - 1 : int.MaxValue;
-				double wider = last != null ? Math.Max(r[1] - r[0] + 1, last[1] - last[0] + 1) : 0;
-				if (last != null && gap < 0.25 * wider)
-				{
-					last[1] = r[1];
-				}
-				else
-				{
-					merged.Add(new int[] { r[0], r[1] });
-				}
-			}
-			int widest = 0;
-			foreach (int[] r in merged) widest = Math.Max(widest, r[1] - r[0] + 1);
-			List<object> lines = new List<object>();
-			for (int m = merged.Count - 1; m >= 0; m--)   // 从右到左
-			{
-				int x0 = merged[m][0];
-				int x1 = merged[m][1];
-				int colW = x1 - x0 + 1;
-				if (colW < Math.Max(4, 0.3 * widest)) continue;
-				// 列内行投影 → 字格;相邻格高 ≤ 1.15 列宽的粘连合并
-				List<int[]> cells = new List<int[]>();
-				int bandStart = -1;
-				for (int y = 0; y <= height; y++)
-				{
-					bool has = y < height;
-					if (has)
+					if (x < width && colCount[x] > 0)
 					{
-						int n = 0;
-						for (int x = x0; x <= x1; x++) n += ink[y * width + x];
-						has = n > 0;
+						if (runStart < 0) runStart = x;
 					}
-					if (has)
+					else if (runStart >= 0)
 					{
-						if (bandStart < 0) bandStart = y;
-					}
-					else if (bandStart >= 0)
-					{
-						int[] last = cells.Count > 0 ? cells[cells.Count - 1] : null;
-						if (last != null && y - 1 - last[0] + 1 <= 1.15 * colW) last[1] = y - 1;
-						else cells.Add(new int[] { bandStart, y - 1 });
-						bandStart = -1;
+						runs.Add(new int[] { runStart, x - 1 });
+						runStart = -1;
 					}
 				}
-				if (cells.Count == 0) continue;
-				int top = cells[0][0];
-				int bottom = cells[cells.Count - 1][1] + 1;
-				string text;
-				double confidence;
-				List<int[]> chars;
-				using (Bitmap source = new Bitmap(imagePath))
-				using (Bitmap strip = StitchStrip(source, x0, x1, cells))
+				List<int[]> merged = new List<int[]>();
+				foreach (int[] r in runs)
 				{
-					if (strip == null) continue;
-					RecognizeBitmap(strip, out text, out confidence, out chars);
-					if (string.IsNullOrEmpty(text) || confidence < 0.3) continue;
-					string cleaned = text.Replace(" ", "");
-					if (cleaned.Length == 0) continue;
-					Dictionary<string, object> line = new Dictionary<string, object>();
-					line["text"] = cleaned;
-					line["confidence"] = confidence;
-					line["vertical"] = true;
-					line["x"] = x0 / (double)width;
-					line["y"] = 1.0 - bottom / (double)height;
-					line["width"] = (x1 - x0 + 1) / (double)width;
-					line["height"] = (bottom - top) / (double)height;
-					line["angle"] = 0.0;
-					line["alternatives"] = new object[0];
-					using (MemoryStream ms = new MemoryStream())
+					int[] last = merged.Count > 0 ? merged[merged.Count - 1] : null;
+					int gap = last != null ? r[0] - last[1] - 1 : int.MaxValue;
+					double wider = last != null ? Math.Max(r[1] - r[0] + 1, last[1] - last[0] + 1) : 0;
+					if (last != null && gap < 0.25 * wider) last[1] = r[1];
+					else merged.Add(new int[] { r[0], r[1] });
+				}
+				int widest = 0;
+				foreach (int[] r in merged) widest = Math.Max(widest, r[1] - r[0] + 1);
+				for (int m = merged.Count - 1; m >= 0; m--)
+				{
+					int x0 = merged[m][0];
+					int x1 = merged[m][1];
+					int colW = x1 - x0 + 1;
+					if (colW < Math.Max(4, 0.3 * widest)) continue;
+					List<int[]> cells = new List<int[]>();
+					int bandStart = -1;
+					for (int y = 0; y <= height; y++)
 					{
-						strip.Save(ms, ImageFormat.Png);
-						line["preview"] = Convert.ToBase64String(ms.ToArray());
+						bool has = y < height;
+						if (has)
+						{
+							int n = 0;
+							for (int x = x0; x <= x1; x++) n += ink[y * width + x];
+							has = n > 0;
+						}
+						if (has)
+						{
+							if (bandStart < 0) bandStart = y;
+						}
+						else if (bandStart >= 0)
+						{
+							int[] last = cells.Count > 0 ? cells[cells.Count - 1] : null;
+							if (last != null && y - 1 - last[0] + 1 <= 1.15 * colW) last[1] = y - 1;
+							else cells.Add(new int[] { bandStart, y - 1 });
+							bandStart = -1;
+						}
 					}
-					line["method"] = "paddle-ocr-v5-server-native-vertical";
-					line["stable"] = confidence >= 0.9;
-					line["ocrAgreed"] = false;
-					line["languages"] = new object[] { "zh", "en" };
-					line["inkX"] = x0 / (double)width;
-					line["inkY"] = 1.0 - bottom / (double)height;
-					line["inkWidth"] = (x1 - x0 + 1) / (double)width;
-					line["inkHeight"] = (bottom - top) / (double)height;
-					lines.Add(line);
+					if (cells.Count == 0) continue;
+					int top = cells[0][0];
+					int bottom = cells[cells.Count - 1][1] + 1;
+					string text;
+					double confidence;
+					List<int[]> chars;
+					using (Bitmap strip = StitchStrip(source, x0, x1, cells))
+					{
+						if (strip == null) continue;
+						RecognizeBitmap(strip, out text, out confidence, out chars);
+						if (string.IsNullOrEmpty(text) || confidence < 0.3) continue;
+						string cleaned = text.Replace(" ", "");
+						if (cleaned.Length == 0) continue;
+						Dictionary<string, object> line = new Dictionary<string, object>();
+						line["text"] = cleaned;
+						line["confidence"] = confidence;
+						line["vertical"] = true;
+						line["x"] = x0 / (double)width;
+						line["y"] = 1.0 - bottom / (double)height;
+						line["width"] = (x1 - x0 + 1) / (double)width;
+						line["height"] = (bottom - top) / (double)height;
+						line["angle"] = 0.0;
+						line["alternatives"] = new object[0];
+						using (MemoryStream ms = new MemoryStream())
+						{
+							strip.Save(ms, ImageFormat.Png);
+							line["preview"] = Convert.ToBase64String(ms.ToArray());
+						}
+						line["method"] = "paddle-ocr-v5-server-native-vertical";
+						line["stable"] = confidence >= 0.9;
+						line["ocrAgreed"] = false;
+						line["languages"] = new object[] { "zh", "en" };
+						line["inkX"] = x0 / (double)width;
+						line["inkY"] = 1.0 - bottom / (double)height;
+						line["inkWidth"] = (x1 - x0 + 1) / (double)width;
+						line["inkHeight"] = (bottom - top) / (double)height;
+						lines.Add(line);
+					}
 				}
 			}
 			Dictionary<string, object> result = new Dictionary<string, object>();
@@ -448,12 +474,21 @@ namespace YunLi.Core
 						if (result.Name != outputName) continue;
 						DenseTensor<float> t = (DenseTensor<float>)result.Value;
 						float[] flat = t.ToArray();
-						pmH = inH / 4;   // DBNet 输出是输入的 1/4
-						pmW = inW / 4;
-						if (flat.Length != pmW * pmH)
+						int[] dims = t.Dimensions.ToArray();
+						if (dims.Length >= 4 && dims[2] > 0 && dims[3] > 0)
 						{
-							pmH = (int)Math.Sqrt(flat.Length / ((double)inW / inH));
-							pmW = flat.Length / pmH;
+							pmH = dims[2];
+							pmW = dims[3];
+						}
+						else
+						{
+							pmH = inH / 4;
+							pmW = inW / 4;
+							if (flat.Length != pmW * pmH)
+							{
+								pmH = Math.Max(1, (int)Math.Sqrt(flat.Length / ((double)inW / inH)));
+								pmW = Math.Max(1, flat.Length / pmH);
+							}
 						}
 						prob = flat;
 						break;
@@ -643,15 +678,23 @@ namespace YunLi.Core
 					break;
 				}
 			}
-			for (int i = 0; i < found.Count; i++)
+			if (found.Count > 0)
 			{
-				int[] cur = found[i];
-				int[] next = i + 1 < found.Count ? found[i + 1] : null;
-				int[] prev = i > 0 ? found[i - 1] : null;
-				int lo = prev != null ? (prev[3] + cur[2]) / 2 : cur[2];
-				int hi = next != null ? (cur[3] + next[2]) / 2 : cur[3];
-				cur[2] = lo;
-				cur[3] = hi;
+				int[] newLo = new int[found.Count];
+				int[] newHi = new int[found.Count];
+				for (int i = 0; i < found.Count; i++)
+				{
+					int[] cur = found[i];
+					int[] next = i + 1 < found.Count ? found[i + 1] : null;
+					int[] prev = i > 0 ? found[i - 1] : null;
+					newLo[i] = prev != null ? (prev[3] + cur[2]) / 2 : cur[2];
+					newHi[i] = next != null ? (cur[3] + next[2]) / 2 : cur[3];
+				}
+				for (int i = 0; i < found.Count; i++)
+				{
+					found[i][2] = newLo[i];
+					found[i][3] = newHi[i];
+				}
 			}
 			text = decoded.ToString();
 			confidence = kept > 0 ? total / kept : 0.0;
@@ -679,12 +722,21 @@ namespace YunLi.Core
 			BitmapData bd = bitmap.LockBits(new Rectangle(0, 0, w, h), ImageLockMode.ReadOnly, PixelFormat.Format32bppArgb);
 			try
 			{
-				byte[] raw = new byte[Math.Abs(bd.Stride) * h];
-				Marshal.Copy(bd.Scan0, raw, 0, raw.Length);
+				int stride = Math.Abs(bd.Stride);
+				byte[] raw = new byte[stride * h];
+				if (bd.Stride > 0)
+				{
+					Marshal.Copy(bd.Scan0, raw, 0, raw.Length);
+				}
+				else
+				{
+					for (int y = 0; y < h; y++)
+						Marshal.Copy(new IntPtr(bd.Scan0.ToInt64() + (long)y * bd.Stride), raw, y * stride, stride);
+				}
 				float[] rgb = new float[w * h * 3];
 				for (int y = 0; y < h; y++)
 				{
-					int row = y * bd.Stride;
+					int row = y * stride;
 					for (int x = 0; x < w; x++)
 					{
 						int i = row + x * 4;
@@ -718,16 +770,29 @@ namespace YunLi.Core
 			BitmapData bd = source.LockBits(new Rectangle(0, 0, w, h), ImageLockMode.ReadOnly, PixelFormat.Format32bppArgb);
 			try
 			{
-				byte[] raw = new byte[Math.Abs(bd.Stride) * h];
-				Marshal.Copy(bd.Scan0, raw, 0, raw.Length);
+				int stride = Math.Abs(bd.Stride);
+				byte[] raw = new byte[stride * h];
+				if (bd.Stride > 0)
+				{
+					Marshal.Copy(bd.Scan0, raw, 0, raw.Length);
+				}
+				else
+				{
+					for (int y = 0; y < h; y++)
+						Marshal.Copy(new IntPtr(bd.Scan0.ToInt64() + (long)y * bd.Stride), raw, y * stride, stride);
+				}
 				byte[] gray = new byte[w * h];
 				for (int y = 0; y < h; y++)
 				{
-					int row = y * bd.Stride;
+					int row = y * stride;
 					for (int x = 0; x < w; x++)
 					{
 						int i = row + x * 4;
-						gray[y * w + x] = (byte)((raw[i] * 299 + raw[i + 1] * 587 + raw[i + 2] * 114) / 1000);
+						int a = raw[i + 3];
+						int b = (raw[i] * a + 255 * (255 - a)) / 255;
+						int g = (raw[i + 1] * a + 255 * (255 - a)) / 255;
+						int r = (raw[i + 2] * a + 255 * (255 - a)) / 255;
+						gray[y * w + x] = (byte)((r * 299 + g * 587 + b * 114) / 1000);
 					}
 				}
 				return gray;

@@ -1116,6 +1116,78 @@ function testCore() {
     check("核心 PdfCurve UniqueOutput 保留 .ai 扩展名", byPrefix("UNIQUE") === "u-out-2.ai", byPrefix("UNIQUE"));
   }
 
+  // 追加回归：自定义 px 尺寸导出 PNG 不再二次放大 3.125 倍、SVG 带 mm 单位、XML 控制符过滤、XLSX 跳过 <rPh> 与无 r 列、PdfCurve 跳过 /BT Name
+  const extra2Ps = [];
+  extra2Ps.push("[Console]::OutputEncoding = [Text.Encoding]::UTF8");
+  extra2Ps.push("$ErrorActionPreference='Stop'");
+  extra2Ps.push("Add-Type -AssemblyName System.Drawing");
+  extra2Ps.push("Add-Type -AssemblyName System.IO.Compression");
+  extra2Ps.push("Add-Type -AssemblyName System.IO.Compression.FileSystem");
+  extra2Ps.push("$asm = [Reflection.Assembly]::LoadFrom(" + psQuote(CORE_EXE) + ")");
+  extra2Ps.push("$bcType = $asm.GetType('YunLi.Core.BarcodeEngine')");
+  extra2Ps.push("$escXml = $bcType.GetMethod('EscapeXml', [Reflection.BindingFlags]'NonPublic,Static')");
+  extra2Ps.push("$escOut = [string]$escXml.Invoke($null, @(\"A\" + [char]0x1D + \"B'C\"))");
+  extra2Ps.push("Write-Output ('ESC ' + $escOut)");
+  // 构造含 <rPh> 拼音和省略 r 属性单元格的 xlsx
+  extra2Ps.push("$pxlsx = Join-Path " + psQuote(outDir) + " 'rph.xlsx'");
+  extra2Ps.push("if (Test-Path -LiteralPath $pxlsx) { Remove-Item -LiteralPath $pxlsx -Force }");
+  extra2Ps.push("$pz = [System.IO.Compression.ZipFile]::Open($pxlsx, [System.IO.Compression.ZipArchiveMode]::Create)");
+  extra2Ps.push("function Add-Z($n, $t) { $e = $pz.CreateEntry($n); $s = $e.Open(); $b = [Text.Encoding]::UTF8.GetBytes($t); $s.Write($b,0,$b.Length); $s.Close() }");
+  extra2Ps.push(`Add-Z 'xl/workbook.xml' '<?xml version="1.0"?><workbook xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main" xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships"><sheets><sheet name="S1" sheetId="1" r:id="rId1"/></sheets></workbook>'`);
+  extra2Ps.push(`Add-Z 'xl/_rels/workbook.xml.rels' '<?xml version="1.0"?><Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/worksheet" Target="worksheets/sheet1.xml"/></Relationships>'`);
+  extra2Ps.push(`Add-Z 'xl/sharedStrings.xml' '<?xml version="1.0"?><sst xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main"><si><t>OK</t><rPh sb="0" eb="1"><t>PY</t></rPh></si></sst>'`);
+  extra2Ps.push(`Add-Z 'xl/worksheets/sheet1.xml' '<?xml version="1.0"?><worksheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main"><sheetData><row r="1"><c t="s"><v>0</v></c><c t="inlineStr"><is><t>H2</t></is></c></row><row r="2"><c t="s"><v>0</v></c><c t="inlineStr"><is><t>V2</t></is></c></row></sheetData></worksheet>'`);
+  extra2Ps.push("$pz.Dispose()");
+  extra2Ps.push("$rt2 = $bcType.GetMethod('ReadTable').Invoke($null, @([string]$pxlsx))");
+  extra2Ps.push("Write-Output ('RPH ' + $rt2['sheets'][0]['headers'][0] + '|' + $rt2['sheets'][0]['headers'][1] + '|' + $rt2['sheets'][0]['rows'][0][0] + '|' + $rt2['sheets'][0]['rows'][0][1])");
+  // PdfCurve /BT Name 不误判活字
+  const namePdf = path.join(pdfDir, "name-bt.pdf");
+  fs.writeFileSync(namePdf, buildRawPdf([
+    "<< /Type /Catalog /Pages 2 0 R >>",
+    "<< /Type /Pages /Kids [3 0 R] /Count 1 >>",
+    "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 200 100] /Resources << /XObject << /BT 4 0 R >> >> /Contents 5 0 R >>",
+    streamObj("/Type /XObject /Subtype /Image /Width 1 /Height 1 /ColorSpace /DeviceGray /BitsPerComponent 8", "\x00"),
+    streamObj("", "q /BT Do Q")
+  ]));
+  extra2Ps.push("$pdfType = $asm.GetType('YunLi.Core.PdfCurve')");
+  extra2Ps.push("$hasLive = $pdfType.GetMethod('HasLiveText', [Reflection.BindingFlags]'NonPublic,Static')");
+  extra2Ps.push("Write-Output ('PDF_NAME_BT ' + $hasLive.Invoke($null, @(" + psQuote(path.join(ROOT, "core", "tools", "qpdf", "qpdf.exe")) + ", " + psQuote(namePdf) + ")))");
+  // 自定义 px 尺寸 PNG 校验（200x100px 应产出恰好 200x100）
+  extra2Ps.push("$pxJson = '{\"items\":[{\"key\":\"CODE128\",\"width\":120,\"height\":60,\"bars\":[[10,10,4,40],[20,10,4,40]],\"shapes\":[],\"texts\":[]}],\"style\":{\"colorMode\":\"k100\"},\"customSize\":{\"enabled\":true,\"width\":200,\"height\":100,\"unit\":\"px\",\"fit\":\"fit\"}}'");
+  extra2Ps.push("$ser = New-Object System.Web.Script.Serialization.JavaScriptSerializer");
+  extra2Ps.push("$pxPayload = $ser.DeserializeObject($pxJson)");
+  extra2Ps.push("$pxOutDir = Join-Path " + psQuote(outDir) + " 'pxout'");
+  extra2Ps.push("[void][IO.Directory]::CreateDirectory($pxOutDir)");
+  extra2Ps.push("$writeOne = $bcType.GetMethod('WriteOne', [Reflection.BindingFlags]'NonPublic,Static')");
+  extra2Ps.push("$pxPng = Join-Path $pxOutDir 'exact.png'");
+  extra2Ps.push("$pxSvg = Join-Path $pxOutDir 'exact.svg'");
+  extra2Ps.push("$cells = [object[]]@($pxPayload['items'][0])");
+  extra2Ps.push("$null = $writeOne.Invoke($null, @([string]$pxPng, 'png', $cells, $pxPayload['style'], $pxPayload['customSize'], 1, 0.0, 0.0))");
+  extra2Ps.push("$pxBmp = [System.Drawing.Bitmap]::FromFile($pxPng)");
+  extra2Ps.push("Write-Output ('PX_PNG ' + $pxBmp.Width + 'x' + $pxBmp.Height); $pxBmp.Dispose()");
+  extra2Ps.push("$mmCustom = $ser.DeserializeObject('{\"enabled\":true,\"width\":40,\"height\":20,\"unit\":\"mm\",\"fit\":\"fit\"}')");
+  extra2Ps.push("$null = $writeOne.Invoke($null, @([string]$pxSvg, 'svg', $cells, $pxPayload['style'], $mmCustom, 1, 0.0, 0.0))");
+  extra2Ps.push("Write-Output ('MM_SVG ' + ([IO.File]::ReadAllText($pxSvg) -match 'width=\"40(\\.\\d+)?mm\"'))");
+  const extra2Path = path.join(outDir, "extra2.ps1");
+  fs.writeFileSync(extra2Path, "\uFEFF" + extra2Ps.join("\r\n"), "utf8");
+  let extra2Out = "";
+  try {
+    extra2Out = execFileSync("powershell", ["-NoProfile", "-ExecutionPolicy", "Bypass", "-File", extra2Path],
+      { encoding: "utf8", maxBuffer: 4 * 1024 * 1024 });
+    check("核心附加回归测试 2 执行", true);
+  } catch (e) {
+    check("核心附加回归测试 2 执行", false, ((e.stdout || "") + (e.stderr || "")).slice(0, 800));
+  }
+  if (extra2Out) {
+    const l2 = extra2Out.split(/\r?\n/).filter((l) => l.trim().length > 0);
+    const get2 = (p) => { const l = l2.find((x) => x.trim().startsWith(p + " ")); return l ? l.trim().slice(p.length + 1) : ""; };
+    check("核心 EscapeXml 过滤 0x1D 并转义单引号", get2("ESC") === "AB&apos;C", get2("ESC"));
+    check("核心 XLSX 跳过 <rPh> 拼音且支持省略 r 属性", get2("RPH") === "OK|H2|OK|V2", get2("RPH"));
+    check("核心 PdfCurve /BT Name 不误判活字", get2("PDF_NAME_BT") === "False", get2("PDF_NAME_BT"));
+    check("核心 px 自定义尺寸 PNG 精确 200x100", get2("PX_PNG") === "200x100", get2("PX_PNG"));
+    check("核心 mm 自定义尺寸 SVG 含 mm 物理单位", get2("MM_SVG") === "True", get2("MM_SVG"));
+  }
+
   try { fs.rmSync(outDir, { recursive: true, force: true }); } catch (e) {}
 }
 

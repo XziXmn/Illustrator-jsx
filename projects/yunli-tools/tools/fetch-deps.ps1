@@ -7,6 +7,7 @@ param(
     [string]$GhostscriptExe = "https://github.com/ArtifexSoftware/ghostpdl-downloads/releases/download/gs10080/gs10080w64.exe"
 )
 $ErrorActionPreference = "Stop"
+[Net.ServicePointManager]::SecurityProtocol = [Net.ServicePointManager]::SecurityProtocol -bor [Net.SecurityProtocolType]::Tls12
 $root = Split-Path -Parent (Split-Path -Parent $MyInvocation.MyCommand.Path)
 $tools = Join-Path $root "core\tools"
 $cache = Join-Path $env:TEMP "yunli-deps"
@@ -45,7 +46,8 @@ if (-not (Test-Path (Join-Path $gsDir "bin\gswin64c.exe"))) {
     if (Test-Path $gsDir) { Remove-Item $gsDir -Recurse -Force }
     New-Item -ItemType Directory -Force -Path $gsDir | Out-Null
     # NSIS 安装包:/S 静默,/D 必须是不带引号的绝对路径且放最后
-    Start-Process -FilePath $setup -ArgumentList "/S", "/D=$gsDir" -Wait
+    $proc = Start-Process -FilePath $setup -ArgumentList "/S", "/D=$gsDir" -PassThru -Wait
+    if ($null -eq $proc -or $proc.ExitCode -ne 0) { throw "Ghostscript 安装器退出异常: $($proc.ExitCode)" }
     # 只保留运行所需目录,去掉卸载器与示例
     foreach ($name in @("doc", "examples", "uninstgs.exe")) {
         $path = Join-Path $gsDir $name

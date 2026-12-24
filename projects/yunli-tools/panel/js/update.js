@@ -89,6 +89,12 @@
           setState("热更新已安装，正在重载面板（无需重启 Illustrator）…", "ok");
           setBusy(true, "重载中…");
           release = null;
+          setTimeout(function () {
+            if (busy) {
+              setState("未检测到自动重载，请重新打开面板以完成升级。", "err");
+              setBusy(false, "检查更新");
+            }
+          }, 15000);
         });
       }
       setState("已下载并通过校验（来源：" + data.source + "）。", "ok");

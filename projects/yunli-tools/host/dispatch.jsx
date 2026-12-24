@@ -3,22 +3,37 @@
 var YunLiTools = {
     dispatch: function (action, encoded) {
         var payload = {};
-        try {
-            payload = JSON.parse(decodeURIComponent(encoded || "%7B%7D"));
-        } catch (e) {
-            payload = {};
+        if (encoded !== undefined && encoded !== null && String(encoded) !== "") {
+            try {
+                payload = JSON.parse(decodeURIComponent(String(encoded)));
+            } catch (e) {
+                return JSON.stringify({ ok: false, error: "参数解析失败：" + (e && e.message ? String(e.message) : String(e)) });
+            }
         }
-        var result;
-        if (action === "inspect") result = YunLiTools.inspect();
-        else if (action === "preview") result = YunLiTools.preview(payload);
-        else if (action === "marks") result = YunLiTools.marks(payload);
-        else if (action === "export") result = YunLiTools.exportTiff(payload);
-        else if (action === "spotSelectInspect") result = YunLiTools.spotSelectInspect();
-        else if (action === "spotSelectRun") result = YunLiTools.spotSelectRun(payload);
-        else if (action === "barcodeRunAi") result = YunLiTools.barcode(payload, "runAi");
-        else if (action === "barcodeExportAiPsd") result = YunLiTools.barcode(payload, "exportAiPsd");
-        else throw new Error("不支持的操作。");
-        return JSON.stringify({ ok: true, data: result });
+        var prevInteract = null;
+        try { prevInteract = app.userInteractionLevel; } catch (eGetUi) {}
+        try {
+            if (action !== "inspect" && action !== "spotSelectInspect" && typeof UserInteractionLevel !== "undefined") {
+                try { app.userInteractionLevel = UserInteractionLevel.DONTDISPLAYALERTS; } catch (eSetUi) {}
+            }
+            var result;
+            if (action === "inspect") result = YunLiTools.inspect();
+            else if (action === "preview") result = YunLiTools.preview(payload);
+            else if (action === "marks") result = YunLiTools.marks(payload);
+            else if (action === "export") result = YunLiTools.exportTiff(payload);
+            else if (action === "spotSelectInspect") result = YunLiTools.spotSelectInspect();
+            else if (action === "spotSelectRun") result = YunLiTools.spotSelectRun(payload);
+            else if (action === "barcodeRunAi") result = YunLiTools.barcode(payload, "runAi");
+            else if (action === "barcodeExportAiPsd") result = YunLiTools.barcode(payload, "exportAiPsd");
+            else throw new Error("不支持的操作。");
+            return JSON.stringify({ ok: true, data: result });
+        } catch (err) {
+            return JSON.stringify({ ok: false, error: (err && err.message) ? String(err.message) : String(err) });
+        } finally {
+            if (prevInteract !== null) {
+                try { app.userInteractionLevel = prevInteract; } catch (eResUi) {}
+            }
+        }
     },
 
     inspect: function () {
@@ -80,6 +95,13 @@ var YunLiTools = {
         if (!app.documents.length) throw new Error("请先打开文档。");
         var doc = app.activeDocument;
         if (doc.name !== payload.document) throw new Error("当前文档已切换，请刷新画板列表。");
+        if (payload.documentPath) {
+            var curPath = "";
+            try { curPath = doc.fullName.fsName; } catch (eDp) { curPath = ""; }
+            if (curPath && curPath !== String(payload.documentPath)) {
+                throw new Error("当前文档路径已变更，请刷新画板列表。");
+            }
+        }
         var index = Number(payload.index);
         if (typeof payload.index !== "number" || !isFinite(index) || index !== Math.floor(index) || index < 0 || index >= doc.artboards.length) {
             throw new Error("画板编号无效，请刷新画板列表。");
@@ -89,7 +111,7 @@ var YunLiTools = {
         var width = rect[2] - rect[0], height = rect[1] - rect[3];
         if (width <= 0 || height <= 0) throw new Error("画板尺寸无效。");
         var limit = payload.mode === "full" ? 600 : 64;
-        var scale = Math.min(limit / width, limit / height) * 100;
+        var scale = Math.min(776.19, Math.max(1, Math.min(limit / width, limit / height) * 100));
         var previous = doc.artboards.getActiveArtboardIndex();
         try {
             doc.artboards.setActiveArtboardIndex(index);
@@ -257,9 +279,11 @@ var YunLiTools = {
                 if (t === "GroupItem") {
                     walk(it.pageItems);
                 } else if (t === "CompoundPathItem") {
+                    if (it.guides || it.clipping) continue;
                     if (it.pathItems.length > 0 && editable(it)) {
                         for (var cp = 0; cp < it.pathItems.length; cp++) {
                             var p0 = it.pathItems[cp];
+                            if (p0.guides || p0.clipping) continue;
                             if ((matchFill && p0.filled && okColor(p0.fillColor)) || (matchStroke && p0.stroked && okColor(p0.strokeColor))) {
                                 matched.push(it);
                                 break;
@@ -282,11 +306,15 @@ var YunLiTools = {
                 }
             }
         }
-        for (var li = 0; li < doc.layers.length; li++) {
-            var layer = doc.layers[li];
-            if (!layer.visible || layer.locked) continue;
-            walk(layer.pageItems);
+        function walkLayers(layerList) {
+            for (var li = 0; li < layerList.length; li++) {
+                var layer = layerList[li];
+                if (!layer || !layer.visible || layer.locked) continue;
+                walk(layer.pageItems);
+                if (layer.layers && layer.layers.length) walkLayers(layer.layers);
+            }
         }
+        walkLayers(doc.layers);
         doc.selection = null;
         for (var m = 0; m < matched.length; m++) {
             try { matched[m].selected = true; } catch (eMs) {}

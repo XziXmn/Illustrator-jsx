@@ -4,8 +4,11 @@
   var foot = document.querySelector(".font-foot");
   var modes = ["restore", "overlay", "merge"];
   function syncActions() {
+    if (!foot) return;
     modes.forEach(function (mode) {
-      foot.querySelector('[data-mode="' + mode + '"]').hidden = document.getElementById("tab-" + mode).getAttribute("aria-selected") !== "true";
+      var action = foot.querySelector('[data-mode="' + mode + '"]');
+      var tab = document.getElementById("tab-" + mode);
+      if (action && tab) action.hidden = tab.getAttribute("aria-selected") !== "true";
     });
   }
   var modeBar = document.querySelector("#view-fonts .modes");

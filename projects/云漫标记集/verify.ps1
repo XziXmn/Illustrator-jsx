@@ -1,10 +1,12 @@
-param(
+﻿param(
     [string]$ScriptPath = (Join-Path $PSScriptRoot '云漫标记集.jsx')
 )
 
 $ErrorActionPreference = 'Stop'
+$OutputEncoding = New-Object System.Text.UTF8Encoding $false
+[Console]::OutputEncoding = New-Object System.Text.UTF8Encoding $false
 $resolvedPath = (Resolve-Path -LiteralPath $ScriptPath).Path
-$content = Get-Content -LiteralPath $resolvedPath -Raw
+$content = Get-Content -LiteralPath $resolvedPath -Raw -Encoding UTF8
 
 function Assert-Contains([string]$Text, [string]$Expected, [string]$Label) {
     if ($Text.IndexOf($Expected, [System.StringComparison]::Ordinal) -lt 0) {

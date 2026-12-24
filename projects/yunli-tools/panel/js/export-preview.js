@@ -36,7 +36,7 @@
     scale.textContent = "原尺寸";
     stage.classList.remove("actual-size");
     status.textContent = "正在读取预览…";
-    dialog.showModal();
+    if (!dialog.open) dialog.showModal();
     if (!context) { status.textContent = "请先刷新画板列表。"; return; }
     YunLiTool.request("preview", { document: context.name, index: index, mode: "full" }).then(function (data) {
       if (serial !== viewerSerial || !dialog.open) return;
@@ -62,12 +62,36 @@
     node.setAttribute("aria-label", "查看画板：" + name);
     node.title = "点击放大预览：" + name;
     node.appendChild(YunLiUI.icon("image"));
-    node.addEventListener("click", function () { open(index, name); });
     return node;
   }
   function pause() {
     generation++;
     if (observer) observer.disconnect();
+  }
+  function loadThumb(node, docName, index, boardLabel, token, seen, nodes) {
+    if (seen[index]) return;
+    seen[index] = true;
+    chain = chain.then(function () {
+      if (token !== generation) return;
+      return YunLiTool.request("preview", { document: docName, index: index, mode: "thumb" }).then(function (result) {
+        if (token !== generation) return;
+        var src = validImage(result);
+        nodes.filter(function (n) { return Number(n.getAttribute("data-board-index")) === index; }).forEach(function (n) {
+          var img = document.createElement("img");
+          img.alt = "";
+          img.src = src;
+          n.replaceChildren(img);
+          n.removeAttribute("data-preview-error");
+          n.title = "点击放大预览：" + boardLabel;
+        });
+      });
+    }).catch(function (error) {
+      if (token !== generation) return;
+      nodes.filter(function (n) { return Number(n.getAttribute("data-board-index")) === index; }).forEach(function (n) {
+        n.setAttribute("data-preview-error", "true");
+        n.title = "缩略图未生成，点击重试：" + error.message;
+      });
+    });
   }
   function refresh(data) {
     pause();
@@ -77,32 +101,22 @@
     nodes.forEach(function (node) {
       node.replaceChildren(YunLiUI.icon("image"));
       node.removeAttribute("data-preview-error");
+      var idx = Number(node.getAttribute("data-board-index"));
+      node.onclick = function () {
+        if (node.getAttribute("data-preview-error") === "true") {
+          node.replaceChildren(YunLiUI.icon("image"));
+          node.removeAttribute("data-preview-error");
+          delete seen[idx];
+          loadThumb(node, data.name, idx, data.artboards[idx], token, seen, nodes);
+        }
+        open(idx, data.artboards[idx]);
+      };
     });
     observer = new IntersectionObserver(function (entries) {
       entries.forEach(function (entry) {
         var index = Number(entry.target.getAttribute("data-board-index"));
         if (!entry.isIntersecting || seen[index]) return;
-        seen[index] = true;
-        chain = chain.then(function () {
-          if (token !== generation) return;
-          return YunLiTool.request("preview", { document: data.name, index: index, mode: "thumb" }).then(function (result) {
-            if (token !== generation) return;
-            var src = validImage(result);
-            nodes.filter(function (node) { return Number(node.getAttribute("data-board-index")) === index; }).forEach(function (node) {
-              var img = document.createElement("img");
-              img.alt = "";
-              img.src = src;
-              node.replaceChildren(img);
-              node.title = "点击放大预览：" + data.artboards[index];
-            });
-          });
-        }).catch(function (error) {
-          if (token !== generation) return;
-          nodes.filter(function (node) { return Number(node.getAttribute("data-board-index")) === index; }).forEach(function (node) {
-            node.setAttribute("data-preview-error", "true");
-            node.title = "缩略图未生成，点击查看或重试：" + error.message;
-          });
-        });
+        loadThumb(entry.target, data.name, index, data.artboards[index], token, seen, nodes);
       });
     });
     nodes.forEach(function (node) { observer.observe(node); });

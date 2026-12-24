@@ -102,7 +102,18 @@ function Copy-YunLiFontAssets([string]$webDir, [string]$assetsDir) {
     $nativeJs = $nativeJs.Replace("location.origin+'/ocr/lang'", "new URL('ocr/lang/',fontBase).href")
     $nativeJs = $nativeJs.Replace("location.origin+'/ocr/paddle'", "new URL('ocr/paddle',fontBase).href")
     # 档位路由:先问核心(C# server 模型),native:false 时落回 wasm mobile → tesseract
-    $nativeJs = $nativeJs.Replace("var result=await managed('image',{session:session});", "var nat=null;try{nat=await managed('ocr',{language:language,session:session});}catch(e){}if(nat&&nat.native)return nat;var result=await managed('image',{session:session});")
+    $nativeSigOld = "async function recognize(language,session,vertical){"
+    $nativeSigNew = "async function recognize(language,session,vertical,forceAi){"
+    if (-not $nativeJs.Contains($nativeSigOld)) { throw "native-runtime.js recognize 签名定位失败" }
+    $nativeJs = $nativeJs.Replace($nativeSigOld, $nativeSigNew)
+    $nativeCallOld = "var result=await managed('image',{session:session});"
+    $nativeCallNew = "var nat=null;try{nat=await managed('ocr',{language:language,session:session,vertical:!!vertical,forceAi:!!forceAi});}catch(e){}if(nat&&nat.native)return nat;var result=await managed('image',{session:session});"
+    if (-not $nativeJs.Contains($nativeCallOld)) { throw "native-runtime.js ocr 路由定位失败" }
+    $nativeJs = $nativeJs.Replace($nativeCallOld, $nativeCallNew)
+    $nativeReqOld = "recognize((payload||{}).language,(payload||{}).session,!!(payload||{}).vertical)"
+    $nativeReqNew = "recognize((payload||{}).language,(payload||{}).session,!!(payload||{}).vertical,!!(payload||{}).forceAi)"
+    if (-not $nativeJs.Contains($nativeReqOld)) { throw "native-runtime.js request 入口定位失败" }
+    $nativeJs = $nativeJs.Replace($nativeReqOld, $nativeReqNew)
     [IO.File]::WriteAllText((Join-Path $fontDir "js\native-runtime.js"), $nativeJs)
     $panelJs = [IO.File]::ReadAllText((Join-Path $ref "web\js\panel.js"))
     $panelJs = $panelJs.Replace("window.ZiXingNative", "window.YunLiFontRuntime")
@@ -115,7 +126,8 @@ function Copy-YunLiFontAssets([string]$webDir, [string]$assetsDir) {
     $cleanBoot = @"
   if(!runtime){flows.forEach(function(f){f.status('请从 Illustrator 的「窗口 → YunLi工具箱」打开。','error');});refresh();return;}
   busy=true;refresh();
-  (function(){var ch=window.chrome&&window.chrome.webview;if(!ch)return Promise.resolve();return new Promise(function(res){var h=function(ev){var d;try{d=JSON.parse(ev.data);}catch(e){return;}if(d&&d.action==='hello'){ch.removeEventListener('message',h);res(d.version||'');}};ch.addEventListener('message',h);ch.postMessage(JSON.stringify({action:'hello'}));setTimeout(function(){ch.removeEventListener('message',h);res('');},3000);});})().then(function(v){if(v&&v<'0.2.0')throw Error('核心程序过旧（v'+v+'）：请完全退出 Illustrator 后重新安装最新 YunLiTools.aip。');return Promise.race([runtime.request('host',{action:'ping',payload:{}}),new Promise(function(_,reject){setTimeout(function(){reject(Error('连接 Illustrator 超时（15 秒），请重试。'));},15000);})]);})
+  function verLt(a,b){var x=String(a||'').split('.'),y=String(b||'').split('.'),m=Math.max(x.length,y.length),i,p,q;for(i=0;i<m;i++){p=parseInt(x[i],10)||0;q=parseInt(y[i],10)||0;if(p!==q)return p<q;}return false;}
+  (function(){var ch=window.chrome&&window.chrome.webview;if(!ch)return Promise.resolve();return new Promise(function(res){var h=function(ev){var d;try{d=JSON.parse(ev.data);}catch(e){return;}if(d&&d.action==='hello'){ch.removeEventListener('message',h);res(d.version||'');}};ch.addEventListener('message',h);ch.postMessage(JSON.stringify({action:'hello'}));setTimeout(function(){ch.removeEventListener('message',h);res('');},3000);});})().then(function(v){if(v&&verLt(v,'0.2.0'))throw Error('核心程序过旧（v'+v+'）：请完全退出 Illustrator 后重新安装最新 YunLiTools.aip。');return Promise.race([runtime.request('host',{action:'ping',payload:{}}),new Promise(function(_,reject){setTimeout(function(){reject(Error('连接 Illustrator 超时（15 秒），请重试。'));},15000);})]);})
     .then(function(){return loadFonts();})
     .then(function(){connected=true;flows[0].status('选中转曲文字后开始识别。');flows[1].status('选中图片或转曲对象后提取文字。');})
     .catch(function(e){connected=false;flows.forEach(function(f){f.status(e.message,'error');});})
@@ -188,12 +200,18 @@ $libs   = Join-Path $root "core\libs"
 $coreOut = Join-Path $outDir "payload"
 New-Item -ItemType Directory -Force -Path $outDir, $coreOut | Out-Null
 
-# ---------------- 1. PIPL(官方生成器) ----------------
+# ---------------- 1. PIPL(官方生成器，跨 PS5/PS7 免引号转义) ----------------
 $piplGen = Join-Path $root "..\..\references\SDK\Adobe Illustrator 2027 SDK\tools\pipl\create_pipl.py"
 Push-Location $rcBase
-python $piplGen -input '[{\"name\":\"YunLi\",\"entry_point\":\"PluginMain\"}]'
-if (-not (Test-Path "plugin.pipl")) { throw "PIPL 生成失败" }
-Pop-Location
+try {
+    if (Test-Path "plugin.pipl") { Remove-Item "plugin.pipl" -Force }
+    $env:YUNLI_PIPL_INPUT = '[{"name":"YunLi","entry_point":"PluginMain"}]'
+    python -c "import os,sys,runpy; p=os.path.abspath(sys.argv[1]); sys.path.insert(0,os.path.dirname(p)); sys.argv=[p,'-input',os.environ['YUNLI_PIPL_INPUT']]; runpy.run_path(p,run_name='__main__')" $piplGen
+    if ($LASTEXITCODE -ne 0 -or -not (Test-Path "plugin.pipl")) { throw "PIPL 生成失败" }
+} finally {
+    Remove-Item Env:\YUNLI_PIPL_INPUT -ErrorAction SilentlyContinue
+    Pop-Location
+}
 
 # ---------------- 2. 原生 SDK 子模块: gcc → YunLiNative.dll ----------------
 $nativeDll = Join-Path $coreOut "YunLiNative.dll"
@@ -208,6 +226,7 @@ Write-Host "原生模块完成: $nativeDll"
 
 # ---------------- 3. 面板与宿主脚本资产 ----------------
 $webDir = Join-Path $coreOut "assets\web"
+if (Test-Path $webDir) { Remove-Item $webDir -Recurse -Force }
 New-Item -ItemType Directory -Force -Path (Join-Path $webDir "js") | Out-Null
 Copy-Item (Join-Path $root "panel\index.html") $webDir -Force
 Copy-Item (Join-Path $root "panel\style.css") $webDir -Force
@@ -254,6 +273,10 @@ if (Test-Path (Join-Path $root "core\src\Update.cs")) { $srcs += (Join-Path $roo
 $resArgs = @()
 $hotZipPath = $null
 if ($Pack) {
+    if (-not (Test-Path (Join-Path $root "core\tools\qpdf\qpdf.exe")) -or
+        -not (Test-Path (Join-Path $root "core\tools\gs\bin\gswin64c.exe"))) {
+        throw "发布打包缺少 PDF 转曲运行时（qpdf 或 Ghostscript），请先运行 tools\fetch-deps.ps1。"
+    }
     Add-Type -AssemblyName System.IO.Compression.FileSystem
 
     # 4a. 先编一份不含 240MB 内嵌资源的轻量 YunLiCore.exe, 打包成热更新包 YunLiHot-<ver>.zip
@@ -350,30 +373,35 @@ Write-Host "核心完成: $exePath"
 
 # ---------------- 5. 壳: gcc → YunLiTools.aip ----------------
 $rc = Join-Path $rcBase "resource.rc"
-if ($Pack) {
-    Copy-Item $exePath (Join-Path $rcBase "payload.bin") -Force
-    Copy-Item $nativeDll (Join-Path $rcBase "native.bin") -Force
-    & $windres -DYUNLI_EMBED_PAYLOAD -I $rcBase -O coff -o (Join-Path $rcBase "resource.o") $rc
-} else {
-    & $windres -I $rcBase -O coff -o (Join-Path $rcBase "resource.o") $rc
+try {
+    if ($Pack) {
+        Copy-Item $exePath (Join-Path $rcBase "payload.bin") -Force
+        Copy-Item $nativeDll (Join-Path $rcBase "native.bin") -Force
+        & $windres -DYUNLI_EMBED_PAYLOAD -I $rcBase -O coff -o (Join-Path $rcBase "resource.o") $rc
+    } else {
+        & $windres -I $rcBase -O coff -o (Join-Path $rcBase "resource.o") $rc
+    }
+    if ($LASTEXITCODE -ne 0) { throw "windres 失败" }
+
+    $aipOut = Join-Path $outDir "YunLiTools.aip"
+    & $gcc -O2 -std=c99 -Wall -Wno-unused-function `
+        -shared -m64 `
+        -o $aipOut `
+        (Join-Path $root "shell\src\main.c") `
+        (Join-Path $rcBase "resource.o") `
+        (Join-Path $root "shell\src\plugin.def") `
+        -static-libgcc
+    if ($LASTEXITCODE -ne 0) { throw "gcc 失败" }
+    $aipLen = (Get-Item $aipOut).Length
+    Write-Host ("壳完成: dist\YunLiTools.aip ({0:N2} MB)" -f ($aipLen / 1MB))
+} finally {
+    if ($Pack) {
+        Remove-Item (Join-Path $rcBase "payload.bin") -Force -ErrorAction SilentlyContinue
+        Remove-Item (Join-Path $rcBase "native.bin") -Force -ErrorAction SilentlyContinue
+    }
 }
-if ($LASTEXITCODE -ne 0) { throw "windres 失败" }
-
-$aipOut = Join-Path $outDir "YunLiTools.aip"
-& $gcc -O2 -std=c99 -Wall -Wno-unused-function `
-    -shared -m64 `
-    -o $aipOut `
-    (Join-Path $root "shell\src\main.c") `
-    (Join-Path $rcBase "resource.o") `
-    (Join-Path $root "shell\src\plugin.def") `
-    -static-libgcc
-if ($LASTEXITCODE -ne 0) { throw "gcc 失败" }
-$aipLen = (Get-Item $aipOut).Length
-Write-Host ("壳完成: dist\YunLiTools.aip ({0:N2} MB)" -f ($aipLen / 1MB))
 
 if ($Pack) {
-    Remove-Item (Join-Path $rcBase "payload.bin") -Force -ErrorAction SilentlyContinue
-    Remove-Item (Join-Path $rcBase "native.bin") -Force -ErrorAction SilentlyContinue
     Write-Host ""
     Write-Host "发布版(单文件 v$version): dist\YunLiTools.aip"
     Write-Host "轻量热更包(v$version):   dist\YunLiHot-$version.zip"

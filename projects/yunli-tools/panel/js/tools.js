@@ -35,7 +35,9 @@
     el.className = "status" + (kind ? " " + kind : "");
   }
   function num(id) {
-    var value = Number(String($(id).value).replace(/^\s+|\s+$/g, ""));
+    var raw = String($(id).value).replace(/^\s+|\s+$/g, "");
+    if (!raw) return null;
+    var value = Number(raw);
     return isFinite(value) ? value : null;
   }
 
@@ -400,11 +402,18 @@
     var tabLayers = $("ex-tab-layers");
     var panelBoards = $("ex-panel-boards");
     var panelLayers = $("ex-panel-layers");
-    if (tabBoards) tabBoards.setAttribute("aria-selected", isBoards ? "true" : "false");
-    if (tabLayers) tabLayers.setAttribute("aria-selected", isBoards ? "false" : "true");
+    if (tabBoards) {
+      tabBoards.setAttribute("aria-selected", isBoards ? "true" : "false");
+      tabBoards.tabIndex = isBoards ? 0 : -1;
+    }
+    if (tabLayers) {
+      tabLayers.setAttribute("aria-selected", isBoards ? "false" : "true");
+      tabLayers.tabIndex = isBoards ? -1 : 0;
+    }
     if (panelBoards) panelBoards.hidden = !isBoards;
     if (panelLayers) panelLayers.hidden = isBoards;
     if (!isBoards) {
+      previewDirty = true;
       YunLiExportPreview.pause();
     } else if (previewDirty && doc) {
       YunLiExportPreview.refresh(doc);
@@ -443,12 +452,23 @@
 
   function applyDocError(error) {
     YunLiExportPreview.pause();
+    previewDirty = true;
     doc = null;
     var file = $("doc-name");
     if (file) file.textContent = "未打开文档";
     spotSig = "";
+    boardSig = "";
+    layerSig = "";
+    layerChoices.clear();
     fillSpots([]);
+    var boardList = $("ex-boards");
+    if (boardList) boardList.textContent = "";
+    var layerList = $("ex-layer-list");
+    if (layerList) layerList.textContent = "";
+    var scopeSel = $("ex-layer-scope");
+    if (scopeSel) scopeSel.textContent = "";
     syncMarkLocks();
+    syncExportSummary();
     $("marks-run").disabled = true;
     $("export-run").disabled = true;
     if (!marksBusy) setStatus("marks-status", error.message, "err");
@@ -545,6 +565,7 @@
   window.YunLiPages = {
     enter: function (name) {
       if (name !== "export") YunLiExportPreview.pause();
+      if (name === "export" && exportBusy) return;
       if (name === "marks" || name === "export" || name === "home") refreshDoc(name);
     }
   };
@@ -558,7 +579,10 @@
     setStatus("marks-status", "正在读取文档…", "");
     refreshDoc("marks");
   });
-  $("ex-refresh").addEventListener("click", function () { window.YunLiPages.enter("export"); });
+  $("ex-refresh").addEventListener("click", function () {
+    if (exportBusy) return;
+    window.YunLiPages.enter("export");
+  });
   $("ex-tab-boards").addEventListener("click", function () { switchExportTab("boards"); });
   $("ex-tab-layers").addEventListener("click", function () { switchExportTab("layers"); });
   var formatGroup = $("ex-layer-format");
@@ -624,25 +648,33 @@
     var size = num("mk-size");
     var offset = num("mk-offset");
     var stroke = num("mk-stroke");
-    if (size === null || offset === null || size < 4 || offset < 0) {
-      setStatus("marks-status", "标记大小必须大于等于 4mm，偏移大于等于 0。", "err");
+    if (size === null || offset === null || size < 4 || size > 500 || offset < 0 || offset > 500) {
+      setStatus("marks-status", "标记大小必须在 4 到 500mm 之间，偏移在 0 到 500mm 之间。", "err");
       return;
     }
-    if (stroke === null || stroke <= 0) {
-      setStatus("marks-status", "线宽必须是大于 0 的数字。", "err");
+    if (stroke === null || stroke <= 0 || stroke > 50) {
+      setStatus("marks-status", "线宽必须是大于 0 且不超过 50mm 的数字。", "err");
       return;
     }
+    var bisectEnabled = $("mk-bisect").checked;
     var hCount = num("mk-hcount");
     var vCount = num("mk-vcount");
     var hSpace = num("mk-hspace");
     var vSpace = num("mk-vspace");
-    if (hCount === null || vCount === null || hCount < 1 || vCount < 1 || hCount !== Math.floor(hCount) || vCount !== Math.floor(vCount)) {
-      setStatus("marks-status", "等分线的水平数和垂直数必须是大于等于 1 的整数。", "err");
-      return;
-    }
-    if (hSpace === null || vSpace === null || hSpace < 0 || vSpace < 0) {
-      setStatus("marks-status", "等分线间距必须大于等于 0。", "err");
-      return;
+    if (bisectEnabled) {
+      if (hCount === null || vCount === null || hCount < 1 || hCount > 100 || vCount < 1 || vCount > 100 || hCount !== Math.floor(hCount) || vCount !== Math.floor(vCount)) {
+        setStatus("marks-status", "等分线的水平数和垂直数必须是 1 到 100 之间的整数。", "err");
+        return;
+      }
+      if (hSpace === null || vSpace === null || hSpace < 0 || hSpace > 500 || vSpace < 0 || vSpace > 500) {
+        setStatus("marks-status", "等分线间距必须在 0 到 500mm 之间。", "err");
+        return;
+      }
+    } else {
+      hCount = hCount !== null && hCount >= 1 ? Math.min(100, Math.floor(hCount)) : 1;
+      vCount = vCount !== null && vCount >= 1 ? Math.min(100, Math.floor(vCount)) : 1;
+      hSpace = hSpace !== null && hSpace >= 0 ? Math.min(500, hSpace) : 0;
+      vSpace = vSpace !== null && vSpace >= 0 ? Math.min(500, vSpace) : 0;
     }
     var button = this;
     marksBusy = true;
@@ -714,6 +746,9 @@
     var button = this;
     exportBusy = true;
     button.disabled = true;
+    if ($("ex-refresh")) $("ex-refresh").disabled = true;
+    if ($("ex-tab-boards")) $("ex-tab-boards").disabled = true;
+    if ($("ex-tab-layers")) $("ex-tab-layers").disabled = true;
     setStatus("export-status", "正在导出…", "");
     YunLiTool.request("export", {
       folder: folder,
@@ -731,6 +766,9 @@
       setStatus("export-status", e.message, "err");
     }).then(function () {
       exportBusy = false;
+      if ($("ex-refresh")) $("ex-refresh").disabled = false;
+      if ($("ex-tab-boards")) $("ex-tab-boards").disabled = false;
+      if ($("ex-tab-layers")) $("ex-tab-layers").disabled = false;
       button.disabled = !doc;
     });
   });

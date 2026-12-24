@@ -9,7 +9,7 @@
     if (loaded[file]) return Promise.resolve();
     return new Promise(function (resolve, reject) {
       var node = document.createElement("script");
-      node.src = new URL(file + "?v=26", base).href;
+      node.src = new URL(file + "?v=27", base).href;
       node.onload = function () { loaded[file] = true; resolve(); };
       node.onerror = function () {
         node.remove();
@@ -28,6 +28,7 @@
     main.inert = true;
     main.setAttribute("aria-busy", "true");
     status.textContent = "正在加载字体工具…";
+    status.className = "";
     retry.hidden = true;
     loading = files.reduce(function (chain, file) { return chain.then(function () { return script(file); }); }, Promise.resolve()).then(function () {
       main.inert = false;

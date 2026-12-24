@@ -114,6 +114,12 @@
     spots: [],
     selection: 0,
     tableStartRow: 0,
+    tableRowMap: null,
+    docReqSeq: 0,
+    tableReqSeq: 0,
+    ocrReqSeq: 0,
+    docTimer: null,
+    ignoreSelUntil: 0,
     ready: false,
     // 用户手动改过导出目录后, 不再自动覆盖。
     dirTouched: false,
@@ -328,7 +334,10 @@
     }
     if (item.mode === "table") {
       var rows = state.table && state.table.rows ? state.table.rows : [];
-      var row = rows[(state.tableStartRow || 0) + idx];
+      var rowIdx = (state.tableRowMap && idx < state.tableRowMap.length)
+        ? state.tableRowMap[idx]
+        : ((state.tableStartRow || 0) + idx);
+      var row = rows[rowIdx];
       if (!row) return "";
       var col = Math.max(0, Number(item.col) || 0);
       return String(row[col] == null ? "" : row[col]).trim();
@@ -582,6 +591,21 @@
       if (!btn) return;
       setRadio(id, btn.getAttribute("data-value"), onChanged);
     });
+    group.addEventListener("keydown", function (ev) {
+      var buttons = Array.prototype.slice.call(group.querySelectorAll(".seg-btn"));
+      var index = buttons.indexOf(ev.target);
+      if (index < 0 || buttons.length === 0) return;
+      var next = index;
+      if (ev.key === "ArrowLeft" || ev.key === "ArrowUp") next = (index + buttons.length - 1) % buttons.length;
+      else if (ev.key === "ArrowRight" || ev.key === "ArrowDown") next = (index + 1) % buttons.length;
+      else if (ev.key === "Home") next = 0;
+      else if (ev.key === "End") next = buttons.length - 1;
+      else return;
+      ev.preventDefault();
+      var target = buttons[next];
+      setRadio(id, target.getAttribute("data-value"), onChanged);
+      target.focus();
+    });
   }
 
   // ---------- 下拉填充 ----------
@@ -610,9 +634,11 @@
     });
     if (total === 0) {
       var empty = document.createElement("option");
-      empty.value = "CODE128";
+      empty.value = "";
+      empty.disabled = true;
       empty.textContent = "无匹配码制";
       sel.appendChild(empty);
+      sel.value = "";
     } else if (sel.querySelector('option[value="' + keep + '"]')) {
       sel.value = keep;
     }
@@ -638,9 +664,17 @@
     var sel = $("bc-spot");
     var keep = sel.value;
     var names = [];
-    (list || state.spots).forEach(function (n) { if (n && names.indexOf(n) === -1) names.push(n); });
-    if (!names.length) names = ["烫金", "白墨", "PANTONE 1205 C"];
+    (list || state.spots || []).forEach(function (n) { if (n && names.indexOf(n) === -1) names.push(n); });
     sel.textContent = "";
+    if (!names.length) {
+      var none = document.createElement("option");
+      none.value = "";
+      none.textContent = "无文档专色";
+      sel.appendChild(none);
+      sel.disabled = true;
+      return;
+    }
+    sel.disabled = false;
     names.forEach(function (n) {
       var opt = document.createElement("option");
       opt.value = n;
@@ -678,26 +712,33 @@
 
   function applyTemplateParams(p) {
     if (!p) return;
-    $("bc-width").value = p.modW; $("bc-width-range").value = p.modW;
-    $("bc-height").value = p.barH; $("bc-height-range").value = p.barH;
-    $("bc-margin").value = p.margin; $("bc-margin-range").value = p.margin;
-    $("bc-show-text").checked = !!p.showText;
-    $("bc-font-size").value = p.fontSize;
-    $("bc-text-gap").value = p.textGap;
-    $("bc-text-margin").value = p.textMargin;
-    $("bc-bg-trans").checked = !!p.bgTrans;
-    $("bc-outline-text").checked = !!p.outlineText;
+    if (p.modW !== undefined) { $("bc-width").value = p.modW; $("bc-width-range").value = p.modW; }
+    if (p.barH !== undefined) { $("bc-height").value = p.barH; $("bc-height-range").value = p.barH; }
+    if (p.margin !== undefined) { $("bc-margin").value = p.margin; $("bc-margin-range").value = p.margin; }
+    if (p.showText !== undefined) $("bc-show-text").checked = !!p.showText;
+    if (p.fontSize !== undefined) $("bc-font-size").value = p.fontSize;
+    if (p.textGap !== undefined) $("bc-text-gap").value = p.textGap;
+    if (p.textMargin !== undefined) $("bc-text-margin").value = p.textMargin;
+    if (p.bgTrans !== undefined) $("bc-bg-trans").checked = !!p.bgTrans;
+    if (p.outlineText !== undefined) $("bc-outline-text").checked = !!p.outlineText;
     if (p.font && state.fonts.indexOf(p.font) !== -1) $("bc-font").value = p.font;
     if (p.fg) $("bc-fg").value = p.fg;
     if (p.bg) $("bc-bg").value = p.bg;
-    if (p.spot) $("bc-spot").value = p.spot;
+    if (p.spot) {
+      var spotSel = $("bc-spot");
+      var foundSpot = false;
+      for (var si = 0; si < spotSel.options.length; si++) {
+        if (spotSel.options[si].value === p.spot) { foundSpot = true; break; }
+      }
+      if (foundSpot) spotSel.value = p.spot;
+    }
     setRadio("bc-text-pos", p.textPos || "bottom");
     setRadio("bc-text-align", p.textAlign || "center");
     setRadio("bc-font-style", p.fontStyle || "normal");
     setRadio("bc-color-mode", p.colorMode || "k100");
     $("bc-color-custom-row").hidden = (p.colorMode || "k100") !== "custom";
     $("bc-color-spot-row").hidden = (p.colorMode || "k100") !== "spot";
-    $("bc-text-zone").classList.toggle("is-off", !p.showText);
+    $("bc-text-zone").classList.toggle("is-off", !$("bc-show-text").checked);
   }
 
   function loadTemplates() {
@@ -706,7 +747,7 @@
       var raw = window.localStorage.getItem(TEMPLATE_KEY);
       if (raw) {
         var list = JSON.parse(raw);
-        if (list && list.length) {
+        if (Array.isArray(list) && list.length) {
           list.forEach(function (t) {
             if (t && t.name && t.params) state.templates.push({ name: String(t.name), params: t.params });
           });
@@ -925,9 +966,22 @@
     syncLayoutGridRow();
   }
 
-  function sampleName(tpl) {
+  function colLabel(i) {
+    var n = i + 1, s = "";
+    while (n > 0) {
+      var r = (n - 1) % 26;
+      s = String.fromCharCode(65 + r) + s;
+      n = Math.floor((n - 1) / 26);
+    }
+    return s;
+  }
+
+  function sampleName(tpl, fmt) {
     var def = currentDef();
     var items = getItems();
+    var expMode = $("bc-exp-mode") ? $("bc-exp-mode").value : "single";
+    var symName = (expMode === "excel") ? "Barcode" : (expMode === "layout" ? "Layout" : def.key);
+    var sampleData = (expMode === "layout" || expMode === "excel") ? "" : (items[0] || def.sample);
     var d = new Date();
     var pad2 = function (n) { return ("0" + n).slice(-2); };
     return tpl
@@ -936,33 +990,41 @@
       .replace(/\{time\}/g, pad2(d.getHours()) + pad2(d.getMinutes()) + pad2(d.getSeconds()))
       .replace(/\{index:(\d+)\}/g, function (m, n) { return new Array(Math.max(1, Number(n)) + 1).join("0").slice(0, Math.max(0, Number(n) - 1)) + "1"; })
       .replace(/\{index\}/g, "1")
-      .replace(/\{name\}/g, def.key)
-      .replace(/\{data\}/g, items[0] || def.sample)
+      .replace(/\{name\}/g, symName)
+      .replace(/\{data\}/g, sampleData)
       .replace(/\{copy\}/g, "1")
       .replace(/\{total\}/g, String(items.length || 1))
       .replace(/\{size\}/g, currentSizeLabel())
+      .replace(/\{ext\}/g, fmt || "pdf")
       .replace(/\{rand\}/g, "0000");
   }
 
   function updateNamePreview() {
     var fmt = $("bc-exp-fmt").value || "pdf";
     var tpl = $("bc-exp-tpl").value || "{name}-{index:3}";
-    $("bc-exp-name-preview").textContent = "预览：" + sampleName(tpl) + "." + fmt;
+    $("bc-exp-name-preview").textContent = "预览：" + sampleName(tpl, fmt) + "." + fmt;
   }
 
-  function renderPreview() {
+  function renderPreview(preserveStatus) {
     var items = getItems();
     if (state.index >= items.length) state.index = items.length - 1;
     if (state.index < 0) state.index = 0;
     $("bc-index").textContent = (items.length ? state.index + 1 : 0) + " / " + items.length;
+    if ($("bc-prev")) $("bc-prev").disabled = items.length <= 1 || state.index <= 0;
+    if ($("bc-next")) $("bc-next").disabled = items.length <= 1 || state.index >= items.length - 1;
+    var symVal = $("bc-symbology").value;
     var def = currentDef();
-    $("bc-valid-badge").textContent = def.key;
+    $("bc-valid-badge").textContent = symVal ? def.key : "无";
 
     var style = pxStyle();
+    var stageEl = $("bc-stage");
+    if (stageEl) stageEl.classList.toggle("is-trans", !!style.bgTrans);
     var text = items.length ? items[state.index] : "";
     var vec = null;
     var error = "";
-    if (!text) {
+    if (!symVal) {
+      error = "没有匹配的码制，请调整筛选词。";
+    } else if (!text) {
       error = "请输入条码内容。";
     } else {
       try {
@@ -978,7 +1040,7 @@
       $("bc-fill-sample").hidden = true;
     } else {
       $("bc-svg-wrap").innerHTML = '<p class="bc-empty">' + esc(error) + "</p>";
-      $("bc-fill-sample").hidden = false;
+      $("bc-fill-sample").hidden = !symVal;
     }
 
     var ruler = $("bc-ruler").value;
@@ -993,14 +1055,16 @@
       else dimEl.textContent = mmW.toFixed(1) + " × " + mmH.toFixed(1) + " mm";
     }
 
-    var colorName = style.colorMode === "k100" ? "单黑K100" : (style.colorMode === "spot" ? ("专色·" + style.spot) : style.fg);
+    var colorName = style.colorMode === "k100" ? "单黑K100" : (style.colorMode === "spot" ? ("专色·" + (style.spot || "未选")) : style.fg);
     var dest = getRadio("bc-dest");
     var destText = dest === "ai" ? "AI 矢量" : String($("bc-exp-fmt").value).toUpperCase();
-    $("bc-foot-hint").textContent = items.length + " 条 · " + def.key + " · " + colorName + " · " + destText;
+    $("bc-foot-hint").textContent = items.length + " 条 · " + (symVal ? def.key : "无") + " · " + colorName + " · " + destText + "（px / mm）";
 
-    if (vec) setStatus("离线矢量编码就绪：" + items.length + " 条 " + def.label + "。", "");
-    else setStatus(error, "err");
-    $("bc-run").disabled = !items.length || state.busy;
+    if (!preserveStatus) {
+      if (vec) setStatus("离线矢量编码就绪：" + items.length + " 条 " + def.label + "。", "");
+      else setStatus(error, "err");
+    }
+    $("bc-run").disabled = !items.length || !symVal || state.busy;
     updateNamePreview();
     syncLayoutGridRow();
   }
@@ -1026,9 +1090,11 @@
 
   // ---------- 桥接 ----------
 
-  function refreshDocument() {
+  function refreshDocument(silent) {
     if (!hasBridge()) return;
+    var seq = ++state.docReqSeq;
     window.YunLiTool.request("inspect").then(function (data) {
+      if (seq !== state.docReqSeq) return;
       state.docPath = data.documentPath || "";
       state.spots = data.spots || [];
       state.selection = data.selection || 0;
@@ -1039,8 +1105,15 @@
         var dir = state.docPath ? state.docPath.replace(/[\\/][^\\/]+$/, "") : (data.desktop || "");
         if (dir) $("bc-exp-dir").value = dir + "\\Barcode";
       }
-      renderPreview();
-    }).catch(function () { /* 无文档时保持预览可用 */ });
+      renderPreview(!!silent);
+    }).catch(function () {
+      if (seq !== state.docReqSeq) return;
+      state.docPath = "";
+      state.spots = [];
+      state.selection = 0;
+      populateSpots([]);
+      if (!silent) renderPreview(true);
+    });
   }
 
   function loadFonts() {
@@ -1071,8 +1144,10 @@
   }
 
   function readTableFile(path) {
+    var seq = ++state.tableReqSeq;
     setStatus("正在读取表格…", "");
     window.YunLiTool.request("barcodeReadTable", { path: path }).then(function (data) {
+      if (seq !== state.tableReqSeq) return;
       var sheets = (data && data.sheets) || [];
       state.sheetData = sheets;
       var sheetSel = $("bc-table-sheet");
@@ -1090,18 +1165,20 @@
       applySheet(sheets[0]);
       setStatus("已读取 " + sheets.length + " 个工作表。", "");
     }).catch(function (e) {
+      if (seq !== state.tableReqSeq) return;
       setStatus(e.message || "表格读取失败。", "err");
     });
   }
 
   function applySheet(sheet) {
     state.table = { headers: sheet.headers || [], rows: sheet.rows || [] };
+    state.tableRowMap = null;
     var colSel = $("bc-table-col");
     colSel.textContent = "";
     (state.table.headers || []).forEach(function (name, i) {
       var opt = document.createElement("option");
       opt.value = String(i);
-      opt.textContent = String.fromCharCode(65 + (i % 26)) + " 列 · " + (name || "未命名");
+      opt.textContent = colLabel(i) + " 列 · " + (name || "未命名");
       colSel.appendChild(opt);
     });
     if (!state.table.headers.length) {
@@ -1121,30 +1198,46 @@
     var col = Math.max(0, Number($("bc-table-col").value) || 0);
     var start = Math.max(0, (parseInt($("bc-table-row").value, 10) || 1) - 1);
     var lines = [];
+    var rowMap = [];
     for (var r = start; r < state.table.rows.length; r++) {
       var row = state.table.rows[r];
       var v = row ? row[col] : null;
-      if (v != null && String(v).trim()) lines.push(String(v).trim());
+      if (v != null && String(v).trim()) {
+        lines.push(String(v).trim());
+        rowMap.push(r);
+      }
     }
     if (!lines.length) { setStatus("所选列没有可用数据。", "err"); return; }
+    // 默认替换当前内容，并用 tableRowMap 精确记录每条条码对应的原始表格行，防止附加文字错位。
     state.tableStartRow = start;
-    appendItems(lines, false);
-    setStatus("已导入 " + lines.length + " 条数据。", "");
+    state.tableRowMap = rowMap;
+    $("bc-content").value = lines.join("\n");
+    $("bc-sep").value = "newline";
+    $("bc-sep-custom").hidden = true;
+    state.index = 0;
+    renderPreview();
+    setStatus("已导入 " + lines.length + " 条数据（已替换原列表并对齐表格行）。", "");
   }
 
   function runOcr() {
     if (!hasBridge()) { setStatus("识码需要从 Illustrator 面板打开。", "err"); return; }
+    var seq = ++state.ocrReqSeq;
     window.YunLiTool.request("barcodePickImage").then(function (picked) {
+      if (seq !== state.ocrReqSeq) return null;
       if (!picked || !picked.path) return null;
       setStatus("正在识别图片中的条码…", "");
       return window.YunLiTool.request("barcodeOcrImage", { path: picked.path });
     }).then(function (data) {
-      if (!data) return;
+      if (seq !== state.ocrReqSeq || !data) return;
       var texts = (data && data.texts) || [];
       if (!texts.length) { setStatus("未在图片中识别到条码数据。", "err"); return; }
+      state.tableRowMap = null;
       appendItems(texts);
       setStatus("识别完成：" + texts.length + " 条（" + (data.engine || "本地引擎") + "）。", "");
-    }).catch(function (e) { setStatus(e.message || "识码失败。", "err"); });
+    }).catch(function (e) {
+      if (seq !== state.ocrReqSeq) return;
+      setStatus(e.message || "识码失败。", "err");
+    });
   }
 
   function tidyContent() {
@@ -1213,6 +1306,7 @@
     setStatus("正在写入 Illustrator 文档…", "", true);
     setBusy(true);
     return window.YunLiTool.request("barcodeRunAi", payload).then(function (data) {
+      state.ignoreSelUntil = Date.now() + 1200;
       var count = data && data.count !== undefined ? data.count : vectors.length;
       var warn = data && data.warnings && data.warnings.length ? " 警告：" + data.warnings.join("；") : "";
       setStatus("已生成 " + count + " 个条码到「" + ((data && data.layer) || "当前图层") + "」，可用 Ctrl+Z 撤回。" + warn, warn ? "err" : "", true);
@@ -1227,6 +1321,18 @@
       if (input) input.focus();
       return Promise.resolve();
     }
+    var unit = $("bc-exp-unit").value || "mm";
+    var customEnabled = $("bc-exp-size-mode").value === "custom";
+    var maxDim = unit === "px" ? 24000 : 2000;
+    var minDim = unit === "px" ? 10 : 1;
+    var rawW = Number($("bc-exp-w").value);
+    var rawH = Number($("bc-exp-h").value);
+    if (customEnabled && (!isFinite(rawW) || !isFinite(rawH) || rawW < minDim || rawW > maxDim || rawH < minDim || rawH > maxDim)) {
+      setStatus("自定义尺寸须在 " + minDim + " 到 " + maxDim + " " + unit + " 之间。", "err", true);
+      return Promise.resolve();
+    }
+    var gapX = Math.max(0, Math.min(500, Number($("bc-ai-gapx").value) || 0));
+    var gapY = Math.max(0, Math.min(500, Number($("bc-ai-gapy").value) || 0));
     var payload = {
       items: vectors,
       mode: $("bc-exp-mode").value,
@@ -1235,16 +1341,15 @@
       template: $("bc-exp-tpl").value || "{name}-{index:3}",
       style: payloadCommon(),
       columns: Math.max(1, Math.min(50, parseInt($("bc-ai-cols").value, 10) || 1)),
-      gapX: Math.max(0, Number($("bc-ai-gapx").value) || 0),
-      gapY: Math.max(0, Number($("bc-ai-gapy").value) || 0),
+      gapX: gapX,
+      gapY: gapY,
       customSize: {
-        enabled: $("bc-exp-size-mode").value === "custom",
-        width: Math.max(1, Number($("bc-exp-w").value) || 50),
-        height: Math.max(1, Number($("bc-exp-h").value) || 30),
-        unit: $("bc-exp-unit").value || "mm",
+        enabled: customEnabled,
+        width: customEnabled ? rawW : 50,
+        height: customEnabled ? rawH : 30,
+        unit: unit,
         fit: $("bc-exp-fit").value || "fit"
-      },
-      tableInfo: state.table ? { headers: state.table.headers, rows: state.table.rows } : null
+      }
     };
     setStatus("正在导出 " + String(payload.format).toUpperCase() + "…", "");
     setBusy(true);
@@ -1256,8 +1361,10 @@
   }
 
   function run() {
+    if (state.busy) return;
     var items = getItems();
     if (!items.length) { setStatus("请先输入条码内容。", "err", true); return; }
+    if (!$("bc-symbology").value) { setStatus("请先选择有效的码制。", "err", true); return; }
     if (!hasBridge()) {
       setStatus("独立预览模式：写入文档与导出需要在 Illustrator 面板中执行。", "err", true);
       return;
@@ -1287,8 +1394,22 @@
   $("bc-prev").querySelector("svg").style.transform = "rotate(180deg)";
   $("bc-next").appendChild(window.YunLiUI.icon("arrow"));
 
-  ["data", "style", "extra", "export"].forEach(function (t) {
-    $("bc-tab-" + t).addEventListener("click", function () { switchTab(t); });
+  var bcTabNames = ["data", "style", "extra", "export"];
+  bcTabNames.forEach(function (t, idx) {
+    var tabEl = $("bc-tab-" + t);
+    tabEl.addEventListener("click", function () { switchTab(t); });
+    tabEl.addEventListener("keydown", function (ev) {
+      var next = idx;
+      if (ev.key === "ArrowLeft") next = (idx + bcTabNames.length - 1) % bcTabNames.length;
+      else if (ev.key === "ArrowRight") next = (idx + 1) % bcTabNames.length;
+      else if (ev.key === "Home") next = 0;
+      else if (ev.key === "End") next = bcTabNames.length - 1;
+      else return;
+      ev.preventDefault();
+      var target = bcTabNames[next];
+      switchTab(target);
+      $("bc-tab-" + target).focus();
+    });
   });
 
   $("bc-prev").addEventListener("click", function () { state.index--; renderPreview(); });
@@ -1309,6 +1430,7 @@
     renderPreview();
   });
   $("bc-content").addEventListener("input", function () {
+    state.tableRowMap = null;
     state.index = 0;
     renderPreview();
   });
@@ -1319,6 +1441,7 @@
   $("bc-sep-custom").addEventListener("input", renderPreview);
   $("bc-fill-sample").addEventListener("click", function () {
     var def = currentDef();
+    state.tableRowMap = null;
     $("bc-content").value = def.sample;
     $("bc-sep").value = "newline";
     $("bc-sep-custom").hidden = true;
@@ -1347,6 +1470,7 @@
     for (var n = start; n <= end; n++) {
       lines.push(prefix + (pad ? ("000000000000" + n).slice(-pad) : String(n)) + suffix);
     }
+    state.tableRowMap = null;
     $("bc-content").value = lines.join("\n");
     $("bc-sep").value = "newline";
     $("bc-sep-custom").hidden = true;
@@ -1407,9 +1531,10 @@
   });
 
   $("bc-tpl-save").addEventListener("click", function () {
-    var name = window.prompt("模板名称", "自定义样式 " + (state.templates.length));
+    var rawName = window.prompt("模板名称", "自定义样式 " + (state.templates.length));
+    var name = rawName ? String(rawName).trim() : "";
     if (!name) return;
-    state.templates.push({ name: String(name).slice(0, 40), params: readTemplateParams() });
+    state.templates.push({ name: name.slice(0, 40), params: readTemplateParams() });
     saveTemplates();
     populateTemplates();
     $("bc-tpl-list").value = String(state.templates.length - 1);
@@ -1492,13 +1617,18 @@
 
   window.addEventListener("yunli:selectionChanged", function () {
     var view = $("view-barcode");
-    if (view && !view.hidden) refreshDocument();
+    if (!view || view.hidden || state.busy || Date.now() < state.ignoreSelUntil) return;
+    if (state.docTimer) clearTimeout(state.docTimer);
+    state.docTimer = setTimeout(function () {
+      state.docTimer = null;
+      if (!view.hidden && !state.busy && Date.now() >= state.ignoreSelUntil) refreshDocument(true);
+    }, 200);
   });
 
   // 从工作台切回条码页时刷新文档路径与专色, 避免沿用上次打开的文档。
   window.addEventListener("hashchange", function () {
     var view = $("view-barcode");
-    if (view && !view.hidden && hasBridge()) refreshDocument();
+    if (view && !view.hidden && hasBridge()) refreshDocument(true);
   });
 
   updateRulePreview();
@@ -1508,5 +1638,9 @@
   setRadio("bc-color-mode", "k100");
   switchTab("data");
   renderPreview();
-  if (hasBridge()) { refreshDocument(); loadFonts(); }
+  if (hasBridge()) {
+    var viewNow = $("view-barcode");
+    if (viewNow && !viewNow.hidden) refreshDocument();
+    loadFonts();
+  }
 })();

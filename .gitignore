@@ -12,6 +12,7 @@ projects/yunli-tools/core/ocr/server/
 projects/yunli-tools/shell/rc/*.o
 projects/yunli-tools/shell/rc/plugin.pipl
 projects/yunli-tools/shell/rc/payload.bin
+projects/yunli-tools/shell/rc/native.bin
 projects/yunli-tools/tools/uitest/__pycache__/
 
 # 第三方运行时：由 tools/fetch-deps.ps1 下载到本地

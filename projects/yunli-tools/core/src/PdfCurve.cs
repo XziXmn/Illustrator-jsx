@@ -186,14 +186,70 @@ namespace YunLi.Core
         {
             Dictionary<string, object> result = new Dictionary<string, object>();
             if (ids.Count == 0) return result;
-            StringBuilder args = new StringBuilder("--json --json-key=qpdf --json-stream-data=none");
-            foreach (int id in ids) args.Append(" --json-object=").Append(id).Append(",0");
-            args.Append(" \"").Append(path).Append('"');
-            Dictionary<string, object> doc = Json.Object(Qpdf(qpdf, args.ToString()));
-            object listObj;
-            if (!doc.TryGetValue("qpdf", out listObj)) return result;
-            Dictionary<string, object> objects = ObjectMap(listObj);
-            return objects ?? result;
+            const int batchSize = 80;
+            for (int start = 0; start < ids.Count; start += batchSize)
+            {
+                int count = Math.Min(batchSize, ids.Count - start);
+                StringBuilder args = new StringBuilder("--json --json-key=qpdf --json-stream-data=none");
+                for (int i = 0; i < count; i++) args.Append(" --json-object=").Append(ids[start + i]).Append(",0");
+                args.Append(" \"").Append(path).Append('"');
+                Dictionary<string, object> doc = Json.Object(Qpdf(qpdf, args.ToString()));
+                object listObj;
+                if (!doc.TryGetValue("qpdf", out listObj)) continue;
+                Dictionary<string, object> objects = ObjectMap(listObj);
+                if (objects != null)
+                {
+                    foreach (KeyValuePair<string, object> kv in objects) result[kv.Key] = kv.Value;
+                }
+            }
+            return result;
+        }
+
+        // 读取页面 /Resources；若页面自身未定义，则沿 /Parent 向上回溯继承 /Pages 节点的 /Resources。
+        static List<object> CollectPageResources(string qpdf, string path, List<int> pageIds)
+        {
+            List<object> resourceValues = new List<object>();
+            List<int> pendingParents = new List<int>();
+            HashSet<int> visited = new HashSet<int>();
+            Dictionary<string, object> pageDicts = FetchObjectDicts(qpdf, path, pageIds);
+            foreach (KeyValuePair<string, object> pair in pageDicts)
+            {
+                Dictionary<string, object> pageDict = ObjectOrStreamDict(pair.Value);
+                if (pageDict == null) continue;
+                object resVal;
+                if (pageDict.TryGetValue("/Resources", out resVal))
+                {
+                    resourceValues.Add(resVal);
+                    continue;
+                }
+                object parentRef;
+                int parentId;
+                if (pageDict.TryGetValue("/Parent", out parentRef) && ObjectId(parentRef as string, out parentId) && visited.Add(parentId))
+                    pendingParents.Add(parentId);
+            }
+            int depth = 0;
+            while (pendingParents.Count > 0 && depth < 16)
+            {
+                depth++;
+                Dictionary<string, object> parents = FetchObjectDicts(qpdf, path, pendingParents);
+                pendingParents = new List<int>();
+                foreach (KeyValuePair<string, object> pair in parents)
+                {
+                    Dictionary<string, object> dict = ObjectOrStreamDict(pair.Value);
+                    if (dict == null) continue;
+                    object resVal;
+                    if (dict.TryGetValue("/Resources", out resVal))
+                    {
+                        resourceValues.Add(resVal);
+                        continue;
+                    }
+                    object parentRef;
+                    int parentId;
+                    if (dict.TryGetValue("/Parent", out parentRef) && ObjectId(parentRef as string, out parentId) && visited.Add(parentId))
+                        pendingParents.Add(parentId);
+                }
+            }
+            return resourceValues;
         }
 
         static Dictionary<string, object> ObjectOrStreamDict(object wrapper)
@@ -304,12 +360,7 @@ namespace YunLi.Core
                 }
             }
 
-            foreach (KeyValuePair<string, object> pair in FetchObjectDicts(qpdf, path, PageIds(qpdf, path)))
-            {
-                Dictionary<string, object> pageDict = ObjectOrStreamDict(pair.Value);
-                object resourceValue;
-                if (pageDict != null && pageDict.TryGetValue("/Resources", out resourceValue)) resourceValues.Add(resourceValue);
-            }
+            resourceValues.AddRange(CollectPageResources(qpdf, path, PageIds(qpdf, path)));
 
             if (resourceValues.Count > 0)
             {
@@ -338,11 +389,11 @@ namespace YunLi.Core
                     }
                     continue;
                 }
-                // JSON 取不动(流太大)时退回逐流扫描。
+                // JSON 取不动(流太大)时退回逐流按原始字节读取扫描，避免 UTF-8 解码破坏内容流。
                 foreach (int id in chunk)
                 {
-                    string text = Qpdf(qpdf, "--show-object=" + id + " --filtered-stream-data \"" + path + "\"");
-                    if (HasTextOperators(Encoding.UTF8.GetBytes(text))) return true;
+                    byte[] raw = QpdfBytes(qpdf, "--show-object=" + id + " --filtered-stream-data \"" + path + "\"");
+                    if (HasTextOperators(raw)) return true;
                 }
             }
             return false;
@@ -351,13 +402,7 @@ namespace YunLi.Core
         // 返回 null 表示结构无法确认；确认没有嵌入字形时返回 false。
         static bool? HasEmbeddedFont(string qpdf, string path)
         {
-            List<object> resourceValues = new List<object>();
-            foreach (KeyValuePair<string, object> pair in FetchObjectDicts(qpdf, path, PageIds(qpdf, path)))
-            {
-                Dictionary<string, object> page = ObjectOrStreamDict(pair.Value);
-                object resourceValue;
-                if (page != null && page.TryGetValue("/Resources", out resourceValue)) resourceValues.Add(resourceValue);
-            }
+            List<object> resourceValues = CollectPageResources(qpdf, path, PageIds(qpdf, path));
             List<Dictionary<string, object>> pageResources = ResolveDicts(qpdf, path, resourceValues);
             if (pageResources == null) return null;
 
@@ -508,6 +553,13 @@ namespace YunLi.Core
                     i += (i + 1 < n && data[i + 1] == (byte)'>') ? 2 : 1;
                     continue;
                 }
+                if (c == (byte)'/')
+                {
+                    // 跳过完整 PDF Name token，防止 /BT、/Tf、/Tj 被误判为活字操作符。
+                    i++;
+                    while (i < n && !IsSpace(data[i]) && !IsDelimiter(data[i])) i++;
+                    continue;
+                }
                 if (IsSpace(c) || IsDelimiter(c)) { i++; continue; }
                 int start = i;
                 while (i < n && !IsSpace(data[i]) && !IsDelimiter(data[i])) i++;
@@ -519,7 +571,7 @@ namespace YunLi.Core
                 if (IsToken(data, start, length, "BI"))
                 {
                     int end = FindToken(data, i, "EI");
-                    if (end < 0) return false;
+                    if (end < 0) return true;
                     i = end + 2;
                 }
             }
@@ -615,14 +667,23 @@ namespace YunLi.Core
         {
             Dictionary<string, object> result = new Dictionary<string, object>();
             if (ids.Count == 0) return result;
-            StringBuilder args = new StringBuilder("--json --json-key=qpdf --json-stream-data=inline");
-            foreach (int id in ids) args.Append(" --json-object=").Append(id).Append(",0");
-            args.Append(" \"").Append(path).Append('"');
-            Dictionary<string, object> doc = Json.Object(Qpdf(qpdf, args.ToString()));
-            object listObj;
-            if (!doc.TryGetValue("qpdf", out listObj)) return result;
-            Dictionary<string, object> objects = ObjectMap(listObj);
-            return objects ?? result;
+            const int batchSize = 80;
+            for (int start = 0; start < ids.Count; start += batchSize)
+            {
+                int count = Math.Min(batchSize, ids.Count - start);
+                StringBuilder args = new StringBuilder("--json --json-key=qpdf --json-stream-data=inline");
+                for (int i = 0; i < count; i++) args.Append(" --json-object=").Append(ids[start + i]).Append(",0");
+                args.Append(" \"").Append(path).Append('"');
+                Dictionary<string, object> doc = Json.Object(Qpdf(qpdf, args.ToString()));
+                object listObj;
+                if (!doc.TryGetValue("qpdf", out listObj)) continue;
+                Dictionary<string, object> objects = ObjectMap(listObj);
+                if (objects != null)
+                {
+                    foreach (KeyValuePair<string, object> kv in objects) result[kv.Key] = kv.Value;
+                }
+            }
+            return result;
         }
 
         // 把字典或引用值统一解析成字典；任一值无法解析时返回 null。
@@ -664,8 +725,9 @@ namespace YunLi.Core
 
         static void OutlineWithGhostscript(string gs, string input, string output)
         {
+            string escapedOut = output.Replace("%", "%%");
             string args = "-q -dBATCH -dNOPAUSE -dSAFER -sDEVICE=pdfwrite -dNoOutputFonts"
-                + " -dCompatibilityLevel=1.6 -sOutputFile=\"" + output + "\" \"" + input + "\"";
+                + " -dCompatibilityLevel=1.6 -sOutputFile=\"" + escapedOut + "\" \"" + input + "\"";
             string bin = Path.GetDirectoryName(gs);
             string root = Directory.GetParent(bin).FullName;
             List<string> libs = new List<string>();
@@ -674,19 +736,50 @@ namespace YunLi.Core
                 string dir = Path.Combine(root, name);
                 if (Directory.Exists(dir)) libs.Add(dir);
             }
-            string error = Run(gs, args, bin, libs.Count == 0 ? null : string.Join(";", libs.ToArray()));
+            string error = Run(gs, args, bin, libs.Count == 0 ? null : string.Join(";", libs.ToArray()), 300000, false);
             if (!File.Exists(output) || new FileInfo(output).Length == 0)
                 throw new Exception("Ghostscript 没有写出转曲 PDF。" + Tail(error));
         }
 
         static string Qpdf(string qpdf, string args)
         {
-            return Run(qpdf, args, Path.GetDirectoryName(qpdf), null);
+            return Run(qpdf, args, Path.GetDirectoryName(qpdf), null, 60000, true);
+        }
+
+        static byte[] QpdfBytes(string qpdf, string args)
+        {
+            ProcessStartInfo info = new ProcessStartInfo();
+            info.FileName = qpdf;
+            info.Arguments = args;
+            info.WorkingDirectory = Path.GetDirectoryName(qpdf);
+            info.UseShellExecute = false;
+            info.RedirectStandardOutput = true;
+            info.RedirectStandardError = true;
+            info.CreateNoWindow = true;
+            using (Process process = Process.Start(info))
+            {
+                System.Threading.Tasks.Task<string> stderr = process.StandardError.ReadToEndAsync();
+                byte[] data;
+                using (MemoryStream ms = new MemoryStream())
+                {
+                    process.StandardOutput.BaseStream.CopyTo(ms);
+                    data = ms.ToArray();
+                }
+                if (!process.WaitForExit(60000))
+                {
+                    try { process.Kill(); } catch (Exception) { }
+                    throw new Exception("qpdf 执行超时。");
+                }
+                string errText = stderr.Result;
+                if (process.ExitCode != 0 && process.ExitCode != 3)
+                    throw new Exception("qpdf 失败：" + Tail(errText));
+                return data;
+            }
         }
 
         // 返回标准输出；进程失败时抛出带尾部错误信息的异常。
-        // 两路输出并发读取，避免一路缓冲区写满、另一路还在等待造成死锁。
-        static string Run(string exe, string args, string workDir, string gsLib)
+        // 两路输出并发读取并加超时，避免缓冲区死锁或畸形 PDF 永久挂死。
+        static string Run(string exe, string args, string workDir, string gsLib, int timeoutMs, bool allowQpdfWarning)
         {
             ProcessStartInfo info = new ProcessStartInfo();
             info.FileName = exe;
@@ -703,12 +796,17 @@ namespace YunLi.Core
             {
                 System.Threading.Tasks.Task<string> stdout = process.StandardOutput.ReadToEndAsync();
                 System.Threading.Tasks.Task<string> stderr = process.StandardError.ReadToEndAsync();
-                process.WaitForExit();
+                if (!process.WaitForExit(timeoutMs))
+                {
+                    try { process.Kill(); } catch (Exception) { }
+                    throw new Exception(Path.GetFileName(exe) + " 执行超时。");
+                }
                 string outText = stdout.Result;
                 string errText = stderr.Result;
-                if (process.ExitCode != 0)
+                bool ok = process.ExitCode == 0 || (allowQpdfWarning && process.ExitCode == 3);
+                if (!ok)
                     throw new Exception(Path.GetFileName(exe) + " 失败：" + Tail(errText.Length > 0 ? errText : outText));
-                return outText.Length > 0 ? outText : errText;
+                return allowQpdfWarning ? outText : (outText.Length > 0 ? outText : errText);
             }
         }
 
@@ -739,9 +837,47 @@ namespace YunLi.Core
             if (Directory.Exists(gsRoot))
             {
                 string[] bins = Directory.GetFiles(gsRoot, "gswin64c.exe", SearchOption.AllDirectories);
-                if (bins.Length > 0) return bins[bins.Length - 1];
+                if (bins.Length > 0)
+                {
+                    Array.Sort(bins, delegate(string a, string b)
+                    {
+                        return CompareGsVersion(a, b);
+                    });
+                    return bins[bins.Length - 1];
+                }
             }
             return null;
+        }
+
+        static int CompareGsVersion(string pathA, string pathB)
+        {
+            string va = ExtractGsVersion(pathA);
+            string vb = ExtractGsVersion(pathB);
+            string[] pa = va.Split('.');
+            string[] pb = vb.Split('.');
+            int max = Math.Max(pa.Length, pb.Length);
+            for (int i = 0; i < max; i++)
+            {
+                int na = 0, nb = 0;
+                if (i < pa.Length) int.TryParse(pa[i], out na);
+                if (i < pb.Length) int.TryParse(pb[i], out nb);
+                if (na != nb) return na.CompareTo(nb);
+            }
+            return string.Compare(pathA, pathB, StringComparison.OrdinalIgnoreCase);
+        }
+
+        static string ExtractGsVersion(string path)
+        {
+            string[] parts = (path ?? "").Split(Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar);
+            for (int i = parts.Length - 1; i >= 0; i--)
+            {
+                if (parts[i].StartsWith("gs", StringComparison.OrdinalIgnoreCase) && parts[i].Length > 2)
+                {
+                    string ver = parts[i].Substring(2);
+                    if (ver.Length > 0 && ver[0] >= '0' && ver[0] <= '9') return ver;
+                }
+            }
+            return "0";
         }
 
         // ---- 杂项 ----

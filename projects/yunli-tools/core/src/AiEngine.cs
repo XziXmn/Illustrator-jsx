@@ -22,15 +22,99 @@ namespace YunLi.Core
 {
 	public static class AiEngine
 	{
-		private const int Port = 8731;
+		private static int port;
 		private const int GpuMinMib = 6000;   // Q4 3B + f16 mmproj 至少 6GB 显存
 		private const int SlowThresholdMs = 25000;
 		private static readonly object Gate = new object();
 		private static Process server;
+		private static IntPtr jobHandle;
+		private static volatile bool shuttingDown;
 		private static bool probeDone;
 		private static bool probeOk;
-		private static bool disabledThisSession;
-		private static readonly JavaScriptSerializer JsonSer = new JavaScriptSerializer { MaxJsonLength = 33554432 };
+		private static volatile bool disabledThisSession;
+
+		[System.Runtime.InteropServices.DllImport("kernel32.dll", CharSet = System.Runtime.InteropServices.CharSet.Unicode)]
+		private static extern IntPtr CreateJobObjectW(IntPtr lpJobAttributes, string lpName);
+
+		[System.Runtime.InteropServices.DllImport("kernel32.dll")]
+		private static extern bool SetInformationJobObject(IntPtr hJob, int infoType, IntPtr lpJobObjectInfo, uint cbJobObjectInfoLength);
+
+		[System.Runtime.InteropServices.DllImport("kernel32.dll")]
+		private static extern bool AssignProcessToJobObject(IntPtr job, IntPtr process);
+
+		[System.Runtime.InteropServices.StructLayout(System.Runtime.InteropServices.LayoutKind.Sequential)]
+		private struct JOBOBJECT_BASIC_LIMIT_INFORMATION
+		{
+			public long PerProcessUserTimeLimit;
+			public long PerJobUserTimeLimit;
+			public uint LimitFlags;
+			public UIntPtr MinimumWorkingSetSize;
+			public UIntPtr MaximumWorkingSetSize;
+			public uint ActiveProcessLimit;
+			public UIntPtr Affinity;
+			public uint PriorityClass;
+			public uint SchedulingClass;
+		}
+
+		[System.Runtime.InteropServices.StructLayout(System.Runtime.InteropServices.LayoutKind.Sequential)]
+		private struct IO_COUNTERS
+		{
+			public ulong ReadOperationCount;
+			public ulong WriteOperationCount;
+			public ulong OtherOperationCount;
+			public ulong ReadTransferCount;
+			public ulong WriteTransferCount;
+			public ulong OtherTransferCount;
+		}
+
+		[System.Runtime.InteropServices.StructLayout(System.Runtime.InteropServices.LayoutKind.Sequential)]
+		private struct JOBOBJECT_EXTENDED_LIMIT_INFORMATION
+		{
+			public JOBOBJECT_BASIC_LIMIT_INFORMATION BasicLimitInformation;
+			public IO_COUNTERS IoInfo;
+			public UIntPtr ProcessMemoryLimit;
+			public UIntPtr JobMemoryLimit;
+			public UIntPtr PeakProcessMemoryUsed;
+			public UIntPtr PeakJobMemoryUsed;
+		}
+
+		private static void AttachKillOnCloseJob(Process proc)
+		{
+			try
+			{
+				if (jobHandle == IntPtr.Zero)
+				{
+					IntPtr h = CreateJobObjectW(IntPtr.Zero, null);
+					if (h != IntPtr.Zero)
+					{
+						JOBOBJECT_EXTENDED_LIMIT_INFORMATION info = new JOBOBJECT_EXTENDED_LIMIT_INFORMATION();
+						info.BasicLimitInformation.LimitFlags = 0x00002000;
+						int size = System.Runtime.InteropServices.Marshal.SizeOf(info);
+						IntPtr ptr = System.Runtime.InteropServices.Marshal.AllocHGlobal(size);
+						try
+						{
+							System.Runtime.InteropServices.Marshal.StructureToPtr(info, ptr, false);
+							SetInformationJobObject(h, 9, ptr, (uint)size);
+						}
+						finally
+						{
+							System.Runtime.InteropServices.Marshal.FreeHGlobal(ptr);
+						}
+						jobHandle = h;
+					}
+				}
+				if (jobHandle != IntPtr.Zero) AssignProcessToJobObject(jobHandle, proc.Handle);
+			}
+			catch (Exception) { }
+		}
+
+		private static int PickFreePort()
+		{
+			System.Net.Sockets.TcpListener listener = new System.Net.Sockets.TcpListener(System.Net.IPAddress.Loopback, 0);
+			listener.Start();
+			try { return ((System.Net.IPEndPoint)listener.LocalEndpoint).Port; }
+			finally { listener.Stop(); }
+		}
 
 		private static string BinDir
 		{
@@ -80,12 +164,27 @@ namespace YunLi.Core
 				};
 				using (Process p = Process.Start(start))
 				{
-					string outText = p.StandardOutput.ReadToEnd();
-					p.WaitForExit(4000);
-					string[] fields = outText.Split(',');
-					long mib;
-					if (fields.Length >= 2 && long.TryParse(fields[1].Trim(), NumberStyles.Any, CultureInfo.InvariantCulture, out mib))
-						return Tuple.Create(fields[0].Trim(), mib);
+					System.Threading.Tasks.Task<string> outTask = p.StandardOutput.ReadToEndAsync();
+					if (!p.WaitForExit(4000))
+					{
+						try { p.Kill(); } catch (Exception) { }
+						return Tuple.Create("", 0L);
+					}
+					string outText = outTask.Result ?? "";
+					string bestName = "";
+					long bestMib = 0;
+					string[] lines = outText.Split(new char[] { '\r', '\n' }, StringSplitOptions.RemoveEmptyEntries);
+					for (int i = 0; i < lines.Length; i++)
+					{
+						string[] fields = lines[i].Split(',');
+						long mib;
+						if (fields.Length >= 2 && long.TryParse(fields[1].Trim(), NumberStyles.Any, CultureInfo.InvariantCulture, out mib) && mib > bestMib)
+						{
+							bestMib = mib;
+							bestName = fields[0].Trim();
+						}
+					}
+					return Tuple.Create(bestName, bestMib);
 				}
 			}
 			catch (Exception) { }
@@ -97,49 +196,83 @@ namespace YunLi.Core
 			return GpuNameMib().Item2 >= GpuMinMib;
 		}
 
-		// 确认 llama-server 在跑;没有就拉起并等 /health
+		// 确认 llama-server 在跑;没有就拉起并等 /health（轮询在锁外，防止阻塞 Shutdown）
 		private static bool EnsureServer()
 		{
+			Process proc;
+			int activePort;
 			lock (Gate)
 			{
-				if (server != null && !server.HasExited) return HealthOk();
-				if (HealthOk()) return true;   // 别的实例已在跑,直接复用
-				try
+				if (shuttingDown) return false;
+				if (server != null && !server.HasExited && port > 0)
 				{
-					ProcessStartInfo start = new ProcessStartInfo
+					proc = server;
+					activePort = port;
+				}
+				else
+				{
+					if (server != null)
 					{
-						FileName = Path.Combine(BinDir, "llama-server.exe"),
-						Arguments = "-m \"" + Path.Combine(ModelDir, "Qwen2.5-VL-3B-Instruct-Q4_K_M.gguf") +
-							"\" --mmproj \"" + Path.Combine(ModelDir, "mmproj-f16.gguf") +
-							"\" --host 127.0.0.1 --port " + Port.ToString(CultureInfo.InvariantCulture) +
-							" -ngl 999 -c 4096 --no-webui",
-						UseShellExecute = false,
-						CreateNoWindow = true,
-						WindowStyle = ProcessWindowStyle.Hidden
-					};
-					server = Process.Start(start);
+						try { server.Dispose(); } catch (Exception) { }
+						server = null;
+					}
+					try
+					{
+						activePort = PickFreePort();
+						ProcessStartInfo start = new ProcessStartInfo
+						{
+							FileName = Path.Combine(BinDir, "llama-server.exe"),
+							Arguments = "-m \"" + Path.Combine(ModelDir, "Qwen2.5-VL-3B-Instruct-Q4_K_M.gguf") +
+								"\" --mmproj \"" + Path.Combine(ModelDir, "mmproj-f16.gguf") +
+								"\" --host 127.0.0.1 --port " + activePort.ToString(CultureInfo.InvariantCulture) +
+								" -ngl 999 -c 4096 --no-webui",
+							UseShellExecute = false,
+							CreateNoWindow = true,
+							WindowStyle = ProcessWindowStyle.Hidden
+						};
+						proc = Process.Start(start);
+						server = proc;
+						port = activePort;
+						AttachKillOnCloseJob(proc);
+					}
+					catch (Exception ex)
+					{
+						YunLi.Core.Program.Log("ai-server start failed " + ex.Message);
+						return false;
+					}
 				}
-				catch (Exception ex)
-				{
-					YunLi.Core.Program.Log("ai-server start failed " + ex.Message);
-					return false;
-				}
-				for (int i = 0; i < 120; i++)
-				{
-					Thread.Sleep(1000);
-					if (server.HasExited) { YunLi.Core.Program.Log("ai-server exited early"); return false; }
-					if (HealthOk()) { YunLi.Core.Program.Log("ai-server ready"); return true; }
-				}
-				YunLi.Core.Program.Log("ai-server health timeout");
-				return false;
 			}
+			if (HealthOk(activePort)) return true;
+			for (int i = 0; i < 120; i++)
+			{
+				if (shuttingDown) return false;
+				Thread.Sleep(1000);
+				if (shuttingDown) return false;
+				bool exited = true;
+				try { exited = proc.HasExited; } catch (Exception) { exited = true; }
+				if (exited) { YunLi.Core.Program.Log("ai-server exited early"); return false; }
+				if (HealthOk(activePort)) { YunLi.Core.Program.Log("ai-server ready"); return true; }
+			}
+			YunLi.Core.Program.Log("ai-server health timeout");
+			lock (Gate)
+			{
+				if (server == proc)
+				{
+					try { if (!proc.HasExited) proc.Kill(); } catch (Exception) { }
+					try { proc.Dispose(); } catch (Exception) { }
+					server = null;
+					port = 0;
+				}
+			}
+			return false;
 		}
 
-		private static bool HealthOk()
+		private static bool HealthOk(int targetPort)
 		{
+			if (targetPort <= 0) return false;
 			try
 			{
-				HttpWebRequest req = (HttpWebRequest)WebRequest.Create("http://127.0.0.1:" + Port.ToString(CultureInfo.InvariantCulture) + "/health");
+				HttpWebRequest req = (HttpWebRequest)WebRequest.Create("http://127.0.0.1:" + targetPort.ToString(CultureInfo.InvariantCulture) + "/health");
 				req.Timeout = 1500;
 				req.Method = "GET";
 				using (HttpWebResponse resp = (HttpWebResponse)req.GetResponse())
@@ -159,14 +292,20 @@ namespace YunLi.Core
 
 		public static void Shutdown()
 		{
+			shuttingDown = true;
 			lock (Gate)
 			{
 				try
 				{
-					if (server != null && !server.HasExited) server.Kill();
+					if (server != null)
+					{
+						try { if (!server.HasExited) server.Kill(); } catch (Exception) { }
+						server.Dispose();
+					}
 				}
 				catch (Exception) { }
 				server = null;
+				port = 0;
 			}
 		}
 
@@ -174,9 +313,13 @@ namespace YunLi.Core
 		public static string RecognizeCrop(Bitmap bitmap, Rectangle crop, out long elapsedMs)
 		{
 			elapsedMs = -1;
+			if (disabledThisSession || shuttingDown) return null;
 			if (!EnsureServer()) return null;
+			int activePort;
+			lock (Gate) { activePort = port; }
+			if (activePort <= 0) return null;
 			Stopwatch watch = Stopwatch.StartNew();
-			string text = Chat(EncodeCrop(bitmap, crop));
+			string text = Chat(activePort, EncodeCrop(bitmap, crop));
 			watch.Stop();
 			elapsedMs = watch.ElapsedMilliseconds;
 			if (elapsedMs > SlowThresholdMs)
@@ -202,17 +345,18 @@ namespace YunLi.Core
 			}
 		}
 
-		private static string Chat(string dataUri)
+		private static string Chat(int activePort, string dataUri)
 		{
 			if (dataUri == null) return null;
+			JavaScriptSerializer jsonSer = new JavaScriptSerializer { MaxJsonLength = 33554432 };
 			StringBuilder body = new StringBuilder();
 			body.Append("{\"messages\":[{\"role\":\"user\",\"content\":[");
 			body.Append("{\"type\":\"image_url\",\"image_url\":{\"url\":");
-			body.Append(JsonSer.Serialize(dataUri));
+			body.Append(jsonSer.Serialize(dataUri));
 			body.Append("}},{\"type\":\"text\",\"text\":");
-			body.Append(JsonSer.Serialize("识别这张图片里的所有文字，按原样输出文字本身，不要解释，不要漏字或改字。"));
+			body.Append(jsonSer.Serialize("识别这张图片里的所有文字，按原样输出文字本身，不要解释，不要漏字或改字。"));
 			body.Append("}}],\"temperature\":0,\"max_tokens\":300}");
-			HttpWebRequest req = (HttpWebRequest)WebRequest.Create("http://127.0.0.1:" + Port.ToString(CultureInfo.InvariantCulture) + "/v1/chat/completions");
+			HttpWebRequest req = (HttpWebRequest)WebRequest.Create("http://127.0.0.1:" + activePort.ToString(CultureInfo.InvariantCulture) + "/v1/chat/completions");
 			req.Timeout = 120000;
 			req.ReadWriteTimeout = 120000;
 			req.Method = "POST";
@@ -223,7 +367,7 @@ namespace YunLi.Core
 			using (HttpWebResponse resp = (HttpWebResponse)req.GetResponse())
 			using (StreamReader reader = new StreamReader(resp.GetResponseStream(), Encoding.UTF8))
 			{
-				Dictionary<string, object> root = JsonSer.DeserializeObject(reader.ReadToEnd()) as Dictionary<string, object>;
+				Dictionary<string, object> root = jsonSer.DeserializeObject(reader.ReadToEnd()) as Dictionary<string, object>;
 				if (root == null) return null;
 				object choicesObj;
 				if (!root.TryGetValue("choices", out choicesObj)) return null;

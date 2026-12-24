@@ -156,9 +156,6 @@
                 if (copied) dst.color = copied;
             }
         } catch (eColor) {}
-        try {
-            if (src.tint !== undefined && dst.tint !== undefined) dst.tint = Number(src.tint);
-        } catch (eTint) {}
     }
 
     // ---------------------------------------------------------------- 字体
@@ -286,12 +283,6 @@
             for (j = 0; j < subs.length; j++) {
                 var pts = subs[j];
                 if (!pts || pts.length < 3) continue;
-                var path;
-                if (target) path = target.pathItems.add();
-                else path = inner.pathItems.add();
-                path.stroked = false;
-                path.filled = true;
-                path.fillColor = fgColor;
                 var anchorPts = [];
                 for (k = 0; k < pts.length; k++) {
                     var p = pts[k];
@@ -299,6 +290,12 @@
                     anchorPts.push([originX + Number(p[0]) * sx, originY - Number(p[1]) * sy]);
                 }
                 if (anchorPts.length < 3) continue;
+                var path;
+                if (target) path = target.pathItems.add();
+                else path = inner.pathItems.add();
+                path.stroked = false;
+                path.filled = true;
+                path.fillColor = fgColor;
                 path.setEntirePath(anchorPts);
                 path.closed = true;
             }
@@ -313,7 +310,7 @@
             var rot = Number(t.rotate) || 0;
             var px = originX + Number(t.x) * sx;
             var py = originY - Number(t.y) * sy;
-            // 旋转时先在原点建基线锚点, 旋转后再平移; 不旋转时直接用目标基线锚点。
+            // 旋转时绕目标基线锚点旋转并对齐（兼容未提供 anchor 的模拟 DOM）
             var tf = inner.textFrames.pointText(rot === 0 ? [px, py] : [0, 0]);
             tf.contents = content;
             var attr = tf.textRange.characterAttributes;
@@ -328,7 +325,8 @@
             }
             var gap = Number(t.gap) || 0;
             if (gap !== 0) {
-                try { attr.tracking = gap * Math.min(sx, sy) * 1000 / Math.max(0.1, Number(t.size)); } catch (eTrack) {}
+                // tracking 单位为千分之一 em，gap 与 t.size 处于同一未缩放坐标系，不乘缩放比。
+                try { attr.tracking = gap * 1000 / Math.max(0.1, Number(t.size)); } catch (eTrack) {}
             }
             var just = Justification.LEFT;
             if (t.anchor === "middle") just = Justification.CENTER;
@@ -336,9 +334,13 @@
             try { tf.paragraphs[0].justification = just; } catch (eJust) {}
 
             if (rot !== 0) {
-                // AI 逆时针为正, 面板数据是顺时针角度。绕文档原点旋转后平移到目标基线。
+                // AI 逆时针为正, 面板数据是顺时针角度。绕文档原点旋转后再补偿平移到目标基线锚点。
                 tf.rotate(-rot, true, true, true, true, Transformation.DOCUMENTORIGIN);
-                tf.translate(px, py);
+                if (tf.anchor && tf.anchor.length >= 2) {
+                    tf.translate(px - Number(tf.anchor[0]), py - Number(tf.anchor[1]));
+                } else {
+                    tf.translate(px, py);
+                }
             }
         }
 
@@ -402,10 +404,19 @@
 
     // ---------------------------------------------------------------- 写入当前文档
 
+    function isLayerWritable(layer) {
+        var cur = layer;
+        while (cur && cur.typename !== "Document") {
+            if (cur.visible === false || cur.locked === true) return false;
+            try { cur = cur.parent; } catch (eP) { break; }
+        }
+        return true;
+    }
+
     function runAi() {
         var doc = requireDocument();
         var layer = doc.activeLayer;
-        if (!layer.visible || layer.locked) throw new Error("当前图层已隐藏或锁定，请解锁并显示后重试。");
+        if (!isLayerWritable(layer)) throw new Error("当前图层（或其父图层）已隐藏或锁定，请解锁并显示后重试。");
 
         var items = readItems();
         if (!items.length) throw new Error("没有可写入的条码数据。");
@@ -440,15 +451,27 @@
         var startX = areaLeft + (areaWidth - totalW) / 2;
         var startY = areaTop - (areaHeight - totalH) / 2;
 
+        var createdGroups = [];
         var count = 0, outlined = 0;
-        for (i = 0; i < items.length; i++) {
-            var item = items[i];
-            var row = Math.floor(i / cols), col = i % cols;
-            var cellW = (Number(item.width) || 0) * PX_TO_PT;
-            var cellLeft = startX + col * (colW + gapX) + (colW - cellW) / 2;
-            var cellTop = startY - row * (rowH + gapY);
-            outlined += drawBarcodeInto(doc, layer, item, cellLeft, cellTop, PX_TO_PT, PX_TO_PT, style, fgColor, bgColor, font);
-            count++;
+        try {
+            for (i = 0; i < items.length; i++) {
+                var item = items[i];
+                var row = Math.floor(i / cols), col = i % cols;
+                var cellW = (Number(item.width) || 0) * PX_TO_PT;
+                var cellLeft = startX + col * (colW + gapX) + (colW - cellW) / 2;
+                var cellTop = startY - row * (rowH + gapY);
+                var beforeLen = layer.groupItems.length;
+                outlined += drawBarcodeInto(doc, layer, item, cellLeft, cellTop, PX_TO_PT, PX_TO_PT, style, fgColor, bgColor, font);
+                if (layer.groupItems.length > beforeLen) {
+                    createdGroups.push(layer.groupItems[0]);
+                }
+                count++;
+            }
+        } catch (drawErr) {
+            for (var r = createdGroups.length - 1; r >= 0; r--) {
+                try { createdGroups[r].remove(); } catch (eRm) {}
+            }
+            throw drawErr;
         }
 
         doc.selection = null;
@@ -496,7 +519,17 @@
         opt.editableText = !(style && style.outlineText);
         opt.antiAliasing = true;
         opt.maximumEditability = true;
+        if (typeof ImageColorSpace !== "undefined") {
+            opt.imageColorSpace = (style && style.colorMode === "custom") ? ImageColorSpace.RGB : ImageColorSpace.CMYK;
+        }
         doc.exportFile(new File(path), ExportType.PHOTOSHOP, opt);
+    }
+
+    function pushUniqueWarning(list, msg) {
+        for (var wi = 0; wi < list.length; wi++) {
+            if (list[wi] === msg) return;
+        }
+        list.push(msg);
     }
 
     function exportAiPsd() {
@@ -510,6 +543,7 @@
         var prevDoc = app.documents && app.documents.length ? app.activeDocument : null;
         var files = [];
         var warnings = [];
+        var docSpace = (style && style.colorMode === "custom") ? DocumentColorSpace.RGB : DocumentColorSpace.CMYK;
         var i;
 
         for (i = 0; i < jobs.length; i++) {
@@ -518,14 +552,19 @@
             try {
                 var pageW = Math.max(1, Number(j.width) || 1) * PX_TO_PT;
                 var pageH = Math.max(1, Number(j.height) || 1) * PX_TO_PT;
-                tmp = app.documents.add(DocumentColorSpace.CMYK, pageW, pageH);
+                if (pageW > 16383 || pageH > 16383) {
+                    throw new Error("导出画板尺寸超过 Illustrator 上限（16383 pt），请缩小自定义尺寸或每行列数。");
+                }
+                tmp = app.documents.add(docSpace, pageW, pageH);
                 var layer = tmp.layers[0];
                 try { layer.name = "条码"; } catch (eLn) {}
 
                 if (style && style.colorMode === "spot") {
                     copySpotToDoc(prevDoc, tmp, style.spot ? String(style.spot) : "");
                 }
-                var fgColor = makeColor(tmp, style, warnings);
+                var jobWarnings = [];
+                var fgColor = makeColor(tmp, style, jobWarnings);
+                for (var jwi = 0; jwi < jobWarnings.length; jwi++) pushUniqueWarning(warnings, jobWarnings[jwi]);
                 var bgColor = makeBackground(style);
                 var font = resolveFont(style.font);
                 var fitMode = custom && custom.enabled && custom.fit ? String(custom.fit) : "fit";

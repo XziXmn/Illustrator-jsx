@@ -36,6 +36,28 @@ assert.throws(() => preview({...payload,document:"另一个文档.ai"}),/文档�
 assert.throws(() => preview({...payload,file:""}),/临时文件/);
 boards[0].artboardRect = [0,0,0,0];
 assert.throws(() => preview(payload),/画板尺寸无效/);
+// 小画板大图预览不得突破 ExportOptionsPNG24 缩放上限 776.19%
+boards[0].artboardRect = [0,10,10,0];
+preview({...payload,mode:"full"});
+assert.ok(exported.options.horizontalScale <= 776.19 && exported.options.verticalScale <= 776.19, "PNG24 缩放不得超过 776.19%");
+assert.equal(active,1);
+// documentPath 变更必须拦截同名文档
+doc.fullName = { fsName: "C:\\a\\预览测试.ai" };
+assert.throws(() => preview({...payload,documentPath:"C:\\b\\预览测试.ai"}),/文档路径已变更/);
+// dispatch 损坏 JSON 必须返回 ok:false 而非静默用默认参数执行
+const badResp = JSON.parse(context.YunLiTools.dispatch("marks", "%7Bbad"));
+assert.equal(badResp.ok, false, "损坏 JSON 应返回 ok:false");
+// 校验独立脚本 json2 兼容层正确转义 \r
+const marksSrc = fs.readFileSync(path.resolve(__dirname, "../../../云漫标记集/云漫标记集.jsx"), "utf8");
+const sepRe = /^\/{10,}JSON\/{10,}\r?$/gm;
+const seps = [...marksSrc.matchAll(sepRe)];
+assert.ok(seps.length >= 2, "json2 分隔线应存在");
+const json2Src = marksSrc.slice(seps[0].index + seps[0][0].length, seps[1].index);
+const jctx = {};
+vm.runInNewContext("delete this.JSON;\n" + json2Src + "\nthis.__j = JSON;", jctx);
+const strWithCr = jctx.__j.stringify({ msg: "a\rb" });
+assert.equal(strWithCr, '{"msg":"a\\rb"}', "json2 必须将 CR 转义为 \\r");
+assert.equal(JSON.parse(strWithCr).msg, "a\rb");
 context.app.documents = [];
 assert.throws(() => preview(payload),/请先打开文档/);
 console.log("画板预览边界与状态恢复检查通过");
